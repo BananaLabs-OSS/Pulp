@@ -6,10 +6,10 @@ fusion.
 
 ## Standalone products
 
-The native CLI assembles a product descriptor into a single distributable
-executable containing its exact Pulp composition, presentation surface, and
-focused host. At launch, the executable verifies and materializes its internal
-runtime into a content-addressed private cache:
+The CLI assembles either a native-hosted composition or a browser-local
+composition. Native products receive a focused executable. Browser-local
+products receive the browser Pulp runtime, an immutable execution manifest,
+and exact hash-verified capability-free Wasm cells alongside their surface:
 
 ```sh
 pulp product plan
@@ -22,6 +22,41 @@ pulp product state -store .pulp/releases
 
 `pulp-product` remains available as a compatibility alias. New tooling should
 use `pulp product`.
+
+A surface selects browser-local execution explicitly. Other surfaces in the
+same product can continue using the native host:
+
+```json
+{
+  "id": "web",
+  "kind": "web",
+  "root": "public",
+  "execution": {
+    "mode": "browser-local",
+    "cells": [
+      {
+        "id": "rules",
+        "manifest": "rules/pulp.cell.toml",
+        "asset": "pulp/rules.wasm"
+      }
+    ],
+    "capabilities": {
+      "optional": ["notification.show.v1"]
+    }
+  }
+}
+```
+
+Browser-local cells must remain free of native host capabilities. Cells in the
+same named execution group may use manifest-authorized synchronous sibling
+calls, which supports Lua orchestration without widening either cell's
+contract. Unrelated groups remain isolated. Optional browser/native
+integrations are surface capabilities rather than ambient Wasm imports. The
+generated `pulp/pulp.browser.json` records exact cell identities, providers,
+dependencies, configuration, limits, artifact locations, and SHA-256 digests.
+Each execution group runs in a module worker. Initialization and provider calls
+use a bounded deadline (five seconds when unspecified); a runaway group is
+terminated without blocking the product surface.
 
 ## Status
 
@@ -60,6 +95,12 @@ Flags:
 - `-storage-root` — root directory for cell-scoped storage (default `./data`). Each cell gets `{root}/{cell_name}/`.
 
 TLS is controlled by `HTTP_CERT` and `HTTP_KEY` environment variables (paths to PEM files), read by `Pulp-ext-http` during Setup — not by command-line flags.
+
+`PULP_INIT_TIMEOUT_MS` gives `pulp_init` a separate, finite startup budget
+(1–900000 milliseconds) for restoring durable state. If omitted, initialization
+uses the cell's normal call timeout. Parent cancellation and shorter parent
+deadlines still apply. This setting does not extend step, provider, or shutdown
+calls; invalid values reject initialization before entering the guest.
 
 Cells that need a deployment secret can opt into individual host environment
 values without inheriting the host environment. Map a config key to an
