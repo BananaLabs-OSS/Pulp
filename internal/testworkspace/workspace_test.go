@@ -11,7 +11,7 @@ func TestRootSupportsFlatAndNestedPhysicalLayouts(t *testing.T) {
 	for _, layout := range []string{"Pulp/internal/host", "pulp/runtime/internal/host", "pulp/runtime/run", "BananaLabs/pulp/runtime/run"} {
 		t.Run(layout, func(t *testing.T) {
 			root := t.TempDir()
-			for _, marker := range []string{"Pulp/go.mod", "Evolution/pulp-cell/pulp.app.toml", "Sessions-Gene/application/pulp.app.toml"} {
+			for _, marker := range []string{"Pulp/go.mod"} {
 				if layout == "BananaLabs/pulp/runtime/run" && marker == "Pulp/go.mod" {
 					marker = "BananaLabs/pulp/runtime/go.mod"
 				}
@@ -44,7 +44,7 @@ func TestRootRejectsIncompleteWorkspace(t *testing.T) {
 
 func TestRootUsesExplicitFixtureWorkspace(t *testing.T) {
 	selected := t.TempDir()
-	for _, marker := range []string{"Pulp/go.mod", "Evolution/pulp-cell/pulp.app.toml", "Sessions-Gene/application/pulp.app.toml"} {
+	for _, marker := range []string{"Pulp/go.mod"} {
 		path := filepath.Join(selected, filepath.FromSlash(marker))
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)

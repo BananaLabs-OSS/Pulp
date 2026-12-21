@@ -37,3 +37,7 @@ testdata/**/*.wasm
 # .vscode/
 .projx/
 audit/
+
+# Local build outputs and private qualification evidence
+/dist/
+/qualification/

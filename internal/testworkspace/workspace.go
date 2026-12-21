@@ -18,7 +18,7 @@ func Root(start string) (string, error) {
 		}
 		selected = filepath.Clean(selected)
 		if !hasApplicationMarkers(selected) {
-			return "", fmt.Errorf("PULP_TEST_WORKSPACE %q lacks declared Pulp/Evolution/Sessions-Gene markers", selected)
+			return "", fmt.Errorf("PULP_TEST_WORKSPACE %q lacks the declared Pulp marker", selected)
 		}
 		return selected, nil
 	}
@@ -33,14 +33,14 @@ func Root(start string) (string, error) {
 		}
 		parent := filepath.Dir(current)
 		if parent == current {
-			return "", fmt.Errorf("no declared Pulp/Evolution/Sessions-Gene test workspace above %q", start)
+			return "", fmt.Errorf("no declared Pulp test workspace above %q", start)
 		}
 		current = parent
 	}
 }
 
 func hasApplicationMarkers(root string) bool {
-	for _, name := range []string{"Pulp/go.mod", "Evolution/pulp-cell/pulp.app.toml", "Sessions-Gene/application/pulp.app.toml"} {
+	for _, name := range []string{"Pulp/go.mod"} {
 		info, err := os.Stat(Join(root, filepath.FromSlash(name)))
 		if err != nil || !info.Mode().IsRegular() {
 			return false
@@ -64,16 +64,8 @@ func Join(root string, parts ...string) string {
 		return root
 	}
 	canonical := map[string]string{
-		"Sessions-Gene": "MonkeyLabs/Sessions/policy", "Marrow": "MonkeyLabs/marrow",
-		"minecraft-resolver": "MonkeyLabs/Sessions/minecraft/minecraft-resolver", "paper-server": "MonkeyLabs/Sessions/minecraft/paper-server",
-		"bedrock-server": "MonkeyLabs/Sessions/minecraft/bedrock-server",
-		"Pulp":           "BananaLabs/pulp/runtime", "Pulp-Lua": "BananaLabs/pulp/lua",
+		"Pulp": "BananaLabs/pulp/runtime", "Pulp-Lua": "BananaLabs/pulp/lua",
 		"Fiber": "BananaLabs/pulp/fiber", "pulp-engines": "BananaLabs/pulp/engines",
-		"Bananauth": "BananaLabs/bananakit/bananauth", "Bananasplit": "BananaLabs/bananakit/bananasplit",
-		"Bananagine": "BananaLabs/bananakit/canopy", "Bunch": "BananaLabs/bananakit/bunch",
-		"Hand": "BananaLabs/bananakit/hand", "Peel": "BananaLabs/bananakit/peel",
-		"projx": "Personal/projx", "projx-workbench": "Personal/projx-workbench",
-		"Hytale-Auth": "BananaLabs/hytale-auth", "Evolution": "MonkeyLabs/Sessions/backend", "Sessions": "MonkeyLabs/Sessions/frontend",
 	}
 	name, suffix, _ := strings.Cut(filepath.ToSlash(parts[0]), "/")
 	if target, ok := canonical[name]; ok {

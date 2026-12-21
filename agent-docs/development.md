@@ -20,22 +20,13 @@ A root `go test ./...` does not cross nested go.mod boundaries. Run affected pac
 
 For code changes, run the narrow relevant test first and the owning project gates next. For guide-only changes, verify local links, scope, and preservation of existing instructions; no service launch or production access is needed.
 
-## Historical application fixtures
+## Sibling fixture workspace
 
-Some tests in `./run` still require the legacy Evolution, Sessions-Gene,
-and Bananauth Pulp application sources, even with `-short`. For those
-tests, set `PULP_TEST_WORKSPACE` to the absolute path of a single qualified
-fixture workspace containing the matching source checkouts. The resolver
-validates the selected workspace and fails if its required markers are
-missing. The fixture sources stay in their recovery workspace. For native
-Sessions verification, use the current backend and policy checkouts.
-
-Verify fixture discovery before running a historical integration suite:
-
-```sh
-PULP_TEST_WORKSPACE=/absolute/path/to/qualified-fixture-workspace \
-  go test ./run -run '^TestFixtureDeclaredWorkspaceResolvesApplicationSources$'
-```
+A few tests in `./run` build sibling sources such as Pulp-Lua or Fiber.
+`internal/testworkspace` finds them from the workspace that holds
+`BananaLabs/pulp/runtime/go.mod` (or a flat `Pulp/go.mod`), or from
+`PULP_TEST_WORKSPACE` when it names such a workspace. Application harness
+tests for private products live with those products, not in Pulp.
 
 ## Host readiness without application routes
 
