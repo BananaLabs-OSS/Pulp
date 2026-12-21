@@ -12,12 +12,13 @@ require (
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 )
 
-require github.com/BananaLabs-OSS/Fiber v0.0.0 // indirect
+require github.com/BananaLabs-OSS/Fiber v0.0.0
 
 require (
 	github.com/BananaLabs-OSS/Pulp-ext-entropy v0.0.0
 	github.com/BananaLabs-OSS/Pulp-ext-fs v0.0.0
 	github.com/BananaLabs-OSS/Pulp-ext-sqlite v0.0.0
+	github.com/BananaLabs-OSS/Pulp-ext-tcp v0.0.0
 	github.com/BananaLabs-OSS/Pulp-ext-udp v0.0.0
 	github.com/BananaLabs-OSS/Pulp-ext-workers v0.0.0
 	github.com/coder/websocket v1.8.14 // indirect
@@ -34,20 +35,22 @@ require (
 	modernc.org/sqlite v1.48.2
 )
 
-replace github.com/BananaLabs-OSS/Pulp-ext-http => ../Pulp-ext-http
+replace github.com/BananaLabs-OSS/Pulp-ext-http => ../extensions/http
 
-replace github.com/BananaLabs-OSS/Pulp-ext-oauth => ../Pulp-ext-oauth
+replace github.com/BananaLabs-OSS/Pulp-ext-oauth => ../extensions/oauth
 
-replace github.com/BananaLabs-OSS/Pulp-ext-jwt => ../Pulp-ext-jwt
+replace github.com/BananaLabs-OSS/Pulp-ext-jwt => ../extensions/jwt
 
-replace github.com/BananaLabs-OSS/Pulp-ext-sqlite => ../Pulp-ext-sqlite
+replace github.com/BananaLabs-OSS/Pulp-ext-sqlite => ../extensions/sqlite
 
-replace github.com/BananaLabs-OSS/Pulp-ext-entropy => ../Pulp-ext-entropy
+replace github.com/BananaLabs-OSS/Pulp-ext-entropy => ../extensions/entropy
 
-replace github.com/BananaLabs-OSS/Pulp-ext-fs => ../Pulp-ext-fs
+replace github.com/BananaLabs-OSS/Pulp-ext-fs => ../extensions/fs
 
-replace github.com/BananaLabs-OSS/Pulp-ext-udp => ../Pulp-ext-udp
+replace github.com/BananaLabs-OSS/Pulp-ext-udp => ../extensions/udp
 
-replace github.com/BananaLabs-OSS/Pulp-ext-workers => ../Pulp-ext-workers
+replace github.com/BananaLabs-OSS/Pulp-ext-workers => ../extensions/workers
 
-replace github.com/BananaLabs-OSS/Fiber => ../Fiber
+replace github.com/BananaLabs-OSS/Fiber => ../fiber
+
+replace github.com/BananaLabs-OSS/Pulp-ext-tcp => ../extensions/tcp

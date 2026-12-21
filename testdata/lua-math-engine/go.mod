@@ -9,4 +9,4 @@ require (
 
 require github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 
-replace github.com/BananaLabs-OSS/Fiber => ../../../Fiber
+replace github.com/BananaLabs-OSS/Fiber => ../../../fiber
