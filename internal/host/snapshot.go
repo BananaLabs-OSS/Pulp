@@ -86,7 +86,7 @@ func (p *Cell) Snapshot(ctx context.Context) ([]byte, error) {
 		return nil, fmt.Errorf("allocate snapshot out-params: %w", err)
 	}
 	defer p.free(callCtx, outPtr, 8)
-	results, err := p.snapshotFn.Call(callCtx, uint64(outPtr))
+	results, err := p.callGuest(callCtx, p.snapshotFn, uint64(outPtr))
 	if err != nil {
 		return nil, fmt.Errorf("pulp_snapshot trap: %w", err)
 	}
@@ -147,7 +147,7 @@ func (p *Cell) Restore(ctx context.Context, snapshot []byte) error {
 		return fmt.Errorf("write restore snapshot: %w", err)
 	}
 	defer p.free(callCtx, ptr, uint32(len(snapshot)))
-	results, err := p.restoreFn.Call(callCtx, uint64(ptr), uint64(len(snapshot)))
+	results, err := p.callGuest(callCtx, p.restoreFn, uint64(ptr), uint64(len(snapshot)))
 	if err != nil {
 		return fmt.Errorf("pulp_restore trap: %w", err)
 	}
@@ -164,11 +164,11 @@ func (p *Cell) snapshotDiagnostic(ctx context.Context, ptrFn, lenFn api.Function
 	if ptrFn == nil || lenFn == nil || p.module == nil || p.module.Memory() == nil {
 		return ""
 	}
-	ptrResult, err := ptrFn.Call(ctx)
+	ptrResult, err := p.callGuest(ctx, ptrFn)
 	if err != nil || len(ptrResult) != 1 {
 		return ""
 	}
-	lenResult, err := lenFn.Call(ctx)
+	lenResult, err := p.callGuest(ctx, lenFn)
 	if err != nil || len(lenResult) != 1 {
 		return ""
 	}

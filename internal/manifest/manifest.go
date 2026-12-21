@@ -80,6 +80,12 @@ type CellSpec struct {
 	// Operational knobs.
 	DedicatedThread bool
 	Snapshotable    bool
+	// IdleTicks opts a headless periodic controller into host timer steps.
+	// It grants no transport or effect capability. Event-only cells default off.
+	IdleTicks bool
+	// IdleTickIntervalMS optionally fixes the maximum idle tick interval for an
+	// opted-in controller. Zero retains the adaptive low-cost default.
+	IdleTickIntervalMS uint32
 
 	// MaxMemoryPages caps the cell's WASM linear memory, in 64 KiB pages.
 	// 0 means "use the host default" (see host.DefaultMaxMemoryPages). The
@@ -164,9 +170,11 @@ type raw struct {
 
 	SharedMemoryGroups []string `toml:"shared_memory_groups"`
 
-	DedicatedThread bool   `toml:"dedicated_thread"`
-	Snapshotable    bool   `toml:"snapshotable"`
-	Restart         string `toml:"restart"`
+	DedicatedThread    bool   `toml:"dedicated_thread"`
+	Snapshotable       bool   `toml:"snapshotable"`
+	IdleTicks          bool   `toml:"idle_ticks"`
+	IdleTickIntervalMS uint32 `toml:"idle_tick_interval_ms"`
+	Restart            string `toml:"restart"`
 
 	MaxMemoryPages uint32 `toml:"max_memory_pages"`
 	CallTimeoutMS  uint32 `toml:"call_timeout_ms"`
@@ -268,6 +276,14 @@ func normalize(r *raw, manifestPath string) (*CellSpec, error) {
 	default:
 		return nil, fmt.Errorf("restart %q is not one of %q, %q, %q", restart, RestartNever, RestartOnCrash, RestartAlways)
 	}
+	if r.IdleTickIntervalMS != 0 {
+		if !r.IdleTicks {
+			return nil, errors.New("idle_tick_interval_ms requires idle_ticks=true")
+		}
+		if r.IdleTickIntervalMS < 10 || r.IdleTickIntervalMS > 1000 {
+			return nil, errors.New("idle_tick_interval_ms must be between 10 and 1000")
+		}
+	}
 
 	dir := filepath.Dir(manifestPath)
 	wasmPath := r.WASM
@@ -324,6 +340,8 @@ func normalize(r *raw, manifestPath string) (*CellSpec, error) {
 		SharedMemoryGroups: dedupe(r.SharedMemoryGroups),
 		DedicatedThread:    r.DedicatedThread,
 		Snapshotable:       r.Snapshotable,
+		IdleTicks:          r.IdleTicks,
+		IdleTickIntervalMS: r.IdleTickIntervalMS,
 		MaxMemoryPages:     r.MaxMemoryPages,
 		CallTimeoutMS:      r.CallTimeoutMS,
 		Restart:            restart,

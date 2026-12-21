@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -24,20 +25,21 @@ type applicationRuntime struct {
 	application HostedApplication
 	config      ScopedApplicationRuntimeFactoryConfig
 
-	mu                sync.Mutex
-	ctx               context.Context
-	cancel            context.CancelFunc
-	runtimes          map[string]*cellRuntime
-	physicalPlan      *dependency.Plan
-	eventTargets      map[string]*cellRuntime
-	allCaps           []ext.Capability
-	declaredUnion     map[string]bool
-	capabilityConfigs map[string]map[string]any
-	setupCaps         map[string]bool
-	registry          *host.Registry
-	ops               *runtimeOps
-	started           bool
-	providerAccess    *applicationProviderAccess
+	mu                        sync.Mutex
+	ctx                       context.Context
+	cancel                    context.CancelFunc
+	runtimes                  map[string]*cellRuntime
+	physicalPlan              *dependency.Plan
+	eventTargets              map[string]*cellRuntime
+	allCaps                   []ext.Capability
+	declaredUnion             map[string]bool
+	capabilityConfigs         map[string]map[string]any
+	setupCaps                 map[string]bool
+	registry                  *host.Registry
+	ops                       *runtimeOps
+	started                   bool
+	providerAccess            *applicationProviderAccess
+	workerProviderRevocations []func()
 }
 
 // ApplicationLifecycleObserver is the narrow host-effect seam around one
@@ -63,17 +65,20 @@ type ApplicationLifecycleObserverV2 interface {
 }
 
 type applicationProviderAccess struct {
-	identity ApplicationIdentity
-	runtimes map[string]*cellRuntime
-	mu       sync.Mutex
-	active   bool
-	calls    sync.WaitGroup
+	logger          *slog.Logger
+	identity        ApplicationIdentity
+	runtimes        map[string]*cellRuntime
+	logicalSpecs    map[string]*manifest.CellSpec
+	physicalTargets map[string]string
+	mu              sync.Mutex
+	active          bool
+	calls           sync.WaitGroup
 	// providerCallLocks serialize host lifecycle work per target cell. A single
 	// application-wide mutex made an eight-second Fleet effect block unrelated
 	// Funding, Identity, and customer-facing Evolution calls. Different cells
 	// are independent WASM instances and may progress concurrently; calls into
 	// the same non-reentrant cell remain serialized here and by Cell itself.
-	providerCallLocks sync.Map // map[string]*sync.Mutex
+	providerCallLocks sync.Map // map[string]chan struct{}
 }
 
 func (a *applicationProviderAccess) Identity() ApplicationIdentity { return a.identity }
@@ -87,16 +92,33 @@ func (a *applicationProviderAccess) CallProvider(ctx context.Context, cellName, 
 	a.calls.Add(1)
 	a.mu.Unlock()
 	defer a.calls.Done()
-	lockValue, _ := a.providerCallLocks.LoadOrStore(cellName, &sync.Mutex{})
-	cellLock := lockValue.(*sync.Mutex)
-	cellLock.Lock()
-	defer cellLock.Unlock()
-	runtime := a.runtimes[cellName]
+	physicalTarget := cellName
+	if target := a.physicalTargets[cellName]; target != "" {
+		physicalTarget = target
+	}
+	// Logical members share a non-reentrant physical instance, so they must
+	// also share the host-call lock. Authorization remains logical below.
+	lockValue, _ := a.providerCallLocks.LoadOrStore(physicalTarget, make(chan struct{}, 1))
+	cellLock := lockValue.(chan struct{})
+	select {
+	case cellLock <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-cellLock }()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	runtime := a.runtimes[physicalTarget]
 	if runtime == nil || runtime.failed.Load() || runtime.cell == nil {
 		return nil, fmt.Errorf("application %s provider cell %q is unavailable", a.identity, cellName)
 	}
 	allowed := false
-	for _, name := range runtime.spec.Provides {
+	spec := runtime.spec
+	if logical := a.logicalSpecs[cellName]; logical != nil {
+		spec = logical
+	}
+	for _, name := range spec.Provides {
 		if name == provider {
 			allowed = true
 			break
@@ -105,7 +127,11 @@ func (a *applicationProviderAccess) CallProvider(ctx context.Context, cellName, 
 	if !allowed {
 		return nil, fmt.Errorf("application %s cell %q does not provide %q", a.identity, cellName, provider)
 	}
-	return callRuntimeProvider(ctx, runtime, provider, args, slog.Default())
+	logger := a.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return callRuntimeProvider(ctx, runtime, provider, args, logger)
 }
 
 func (a *applicationProviderAccess) revoke() {
@@ -282,8 +308,12 @@ func (r *applicationRuntime) HTTPAddress() string {
 func (r *applicationRuntime) Start(parent context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.started {
-		return fmt.Errorf("application %s is already started", r.application.Identity)
+	if r.started || len(r.runtimes) != 0 || len(r.setupCaps) != 0 {
+		return fmt.Errorf("application %s is already started or retains cleanup ownership", r.application.Identity)
+	}
+	initParallelism, err := applicationInitParallelism(os.Getenv("PULP_INIT_PARALLELISM"))
+	if err != nil {
+		return err
 	}
 	loaded, err := manifest.LoadApp(r.application.ManifestPath)
 	if err != nil {
@@ -359,7 +389,7 @@ func (r *applicationRuntime) Start(parent context.Context) error {
 		}
 		r.runtimes[placement.Address] = &cellRuntime{spec: spec, address: placement.Address, scope: scope, events: make(chan routedEvent, eventChanSize), ctx: cellCtx, moduleCancel: moduleCancel, stepCtx: stepCtx, cancel: stepCancel, declared: declared, readyCh: make(chan struct{}), stepDone: make(chan struct{})}
 	}
-	r.registry.Always(siblingCapabilityWithCrossApplication(newPlacedSiblingRegistry(r.runtimes, logicalSpecs, physicalTargets), r.config.CrossApplications, r.application))
+	r.registry.Always(siblingCapabilityWithCrossApplication(newPlacedSiblingRegistry(r.runtimes, logicalSpecs, physicalTargets, r.config.Logger), r.config.CrossApplications, r.application))
 	missing := validateSiblingLinks(r.runtimes)
 	if len(loaded.ExecutionUnits) > 0 {
 		missing = validatePlacedSiblingLinks(logicalSpecs)
@@ -371,7 +401,7 @@ func (r *applicationRuntime) Start(parent context.Context) error {
 	for _, placement := range physicalPlacements {
 		placementsByAddress[placement.Address] = placement
 	}
-	_, initErr := dependency.Execute(r.ctx, r.physicalPlan, 0, func(ctx context.Context, address string) error {
+	_, initErr := dependency.Execute(r.ctx, r.physicalPlan, initParallelism, func(ctx context.Context, address string) error {
 		placement := placementsByAddress[address]
 		spec := placement.Spec
 		rt := r.runtimes[address]
@@ -382,14 +412,16 @@ func (r *applicationRuntime) Start(parent context.Context) error {
 			return err
 		}
 		limits := &host.Limits{
-			MaxMemoryPages: spec.MaxMemoryPages,
-			CallTimeout:    time.Duration(spec.CallTimeoutMS) * time.Millisecond,
+			DisableHostEnvironment: r.config.Limits != nil && r.config.Limits.DisableHostEnvironment,
+			MaxMemoryPages:         spec.MaxMemoryPages,
+			CallTimeout:            time.Duration(spec.CallTimeoutMS) * time.Millisecond,
 			// Application cells are long-lived but supervised. Interrupt a guest
 			// that fails to return before its call budget so one placement cannot
 			// permanently retain its execution lock and a host CPU.
 			Interruptible: true,
 		}
 		cell, err := host.LoadScoped(rt.ctx, spec, r.registry, limits, r.config.Logger, rt.effectiveScope())
+		rt.cell = cell // Failed cleanup may return a partial owned cell.
 		if err != nil {
 			rt.failed.Store(true)
 			close(rt.readyCh)
@@ -437,7 +469,10 @@ func (r *applicationRuntime) Start(parent context.Context) error {
 		r.ops.launchStep(rt)
 	}
 	r.started = true
-	r.providerAccess = &applicationProviderAccess{identity: r.application.Identity, runtimes: r.runtimes, active: true}
+	r.providerAccess = &applicationProviderAccess{identity: r.application.Identity, runtimes: r.runtimes, logicalSpecs: logicalSpecs, physicalTargets: physicalTargets, active: true, logger: r.config.Logger}
+	if err := r.bindWorkerProviders(); err != nil {
+		return r.startFailure(err)
+	}
 	if err := deploymentOperatorCommands.bind(r.application.Identity, r.providerAccess); err != nil {
 		return r.startFailure(fmt.Errorf("bind operator commands: %w", err))
 	}
@@ -469,7 +504,9 @@ func (r *applicationRuntime) setupCapabilities() error {
 		return err
 	}
 	storageRoot := r.config.StorageRoot
-	if r.application.StorageNamespace != "" {
+	if explicit, ok := r.config.ApplicationStorageRoots[r.application.Identity]; ok {
+		storageRoot = explicit
+	} else if r.application.StorageNamespace != "" {
 		storageRoot = filepath.Join(storageRoot, r.application.StorageNamespace, r.application.Identity.InstanceID)
 	}
 	env := ext.SetupEnv{Scope: scope, Endpoints: r.config.Endpoints, StorageRoot: storageRoot, StorageNamespaces: r.config.StorageNamespaces, HTTPPort: r.config.HTTPPort, PlacementGrants: r.config.PlacementGrants, Logger: r.config.Logger}
@@ -613,14 +650,13 @@ func (r *applicationRuntime) teardownCapabilities() {
 }
 
 func (r *applicationRuntime) startFailure(cause error) error {
-	r.stopLocked(context.Background())
-	return cause
+	return errors.Join(cause, r.stopLocked(context.Background()))
 }
 
 func (r *applicationRuntime) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.started {
+	if !r.started && len(r.runtimes) == 0 && len(r.setupCaps) == 0 {
 		return nil
 	}
 	return r.stopLocked(ctx)
@@ -637,9 +673,15 @@ func (r *applicationRuntime) stopLocked(ctx context.Context) error {
 	}
 	if r.config.Lifecycle != nil {
 		if err := r.config.Lifecycle.BeforeApplicationShutdown(ctx, r.application.Identity); err != nil {
-			errs = append(errs, err)
+			// The observer still owns in-flight effects. Retain cells and scoped
+			// capabilities for a later drain retry instead of closing their clients.
+			return err
 		}
 	}
+	for _, revoke := range r.workerProviderRevocations {
+		revoke()
+	}
+	r.workerProviderRevocations = nil
 	if r.providerAccess != nil {
 		deploymentOperatorCommands.unbind(r.application.Identity, r.providerAccess)
 		r.providerAccess.revoke()
@@ -682,6 +724,9 @@ func (r *applicationRuntime) stopLocked(ctx context.Context) error {
 		if rt.moduleCancel != nil {
 			rt.moduleCancel()
 		}
+	}
+	if len(errs) != 0 {
+		return errors.Join(errs...)
 	}
 	r.teardownCapabilities()
 	if r.config.Endpoints != nil {

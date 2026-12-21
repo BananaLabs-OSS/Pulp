@@ -182,11 +182,30 @@ func callDeclaredProvider(runtime *applicationRuntime, ctx context.Context, cell
 	if runtime == nil {
 		return nil, errCrossApplicationUnavailable
 	}
-	target := runtime.runtimes[cellName]
+	// Cross-application addresses remain logical when deployment combines
+	// several cells into one physical runtime. Resolve placement without
+	// borrowing another member's provider contract from the fused artifact.
+	physical := cellName
+	access := runtime.providerAccess
+	if access != nil && access.physicalTargets[cellName] != "" {
+		physical = access.physicalTargets[cellName]
+	}
+	target := runtime.runtimes[physical]
 	if target == nil || target.failed.Load() || target.cell == nil {
 		return nil, fmt.Errorf("%w: provider cell %q", errCrossApplicationUnavailable, cellName)
 	}
-	for _, declared := range target.spec.Provides {
+	spec := target.spec
+	if access != nil && access.logicalSpecs != nil {
+		spec = access.logicalSpecs[cellName]
+		if spec == nil && physical == cellName {
+			// An explicitly addressed instance retains its declared cell spec.
+			spec = access.logicalSpecs[target.spec.Name]
+		}
+		if spec == nil {
+			return nil, fmt.Errorf("%w: undeclared logical cell %q", errCrossApplicationUnavailable, cellName)
+		}
+	}
+	for _, declared := range spec.Provides {
 		if declared == provider {
 			return callRuntimeProvider(ctx, target, provider, args, runtime.config.Logger)
 		}

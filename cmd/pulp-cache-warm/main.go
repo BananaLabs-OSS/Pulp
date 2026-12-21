@@ -1,7 +1,8 @@
 // Command pulp-cache-warm compiles every WASM module below one or more paths
 // into Pulp's persistent wazero cache without instantiating or initializing a
-// cell. It is intended for immutable image builds: the resulting cache can be
-// copied into the runtime image and used on the first container start.
+// cell. A build-time cache is an optimization, not a portable startup guarantee:
+// wazero also keys compiled code by CPU features. Run it as a separate startup
+// process on the target CPU to bound compilation memory before loading guests.
 package main
 
 import (
@@ -15,35 +16,90 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/BananaLabs-OSS/Pulp/internal/host"
+	"github.com/BananaLabs-OSS/Pulp/internal/manifest"
 	"github.com/tetratelabs/wazero"
 )
 
 func main() {
 	cacheDir := flag.String("cache", "", "destination directory for the persistent wazero cache")
+	hostPath := flag.String("host", "", "warm the selected physical modules of a host manifest without initializing guests")
 	flag.Parse()
-	if *cacheDir == "" || flag.NArg() == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pulp-cache-warm -cache DIR PATH [PATH...]")
+	if *cacheDir == "" || (*hostPath == "" && flag.NArg() == 0) || (*hostPath != "" && flag.NArg() != 0) {
+		fmt.Fprintln(os.Stderr, "usage: pulp-cache-warm -cache DIR [-host HOST | PATH [PATH...]]")
 		os.Exit(2)
 	}
-	if err := warm(context.Background(), *cacheDir, flag.Args()); err != nil {
+	paths := flag.Args()
+	if *hostPath != "" {
+		var err error
+		paths, err = hostWasmPaths(*hostPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "resolve pulp host: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if err := warm(context.Background(), *cacheDir, paths); err != nil {
 		fmt.Fprintf(os.Stderr, "warm pulp cache: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func hostWasmPaths(path string) ([]string, error) {
+	h, err := manifest.LoadHost(path)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, app := range h.Applications {
+		paths = append(paths, applicationWasmPaths(app.Application)...)
+	}
+	return wasmPaths(paths)
+}
+
+func applicationWasmPaths(app *manifest.Application) []string {
+	var paths []string
+	fused := make(map[string]bool)
+	for _, unit := range app.ExecutionUnits {
+		paths = append(paths, unit.Artifact.WASMPath)
+		for _, member := range unit.Members {
+			fused[member] = true
+		}
+	}
+	for _, placement := range app.Placements {
+		if !fused[placement.Spec.Name] {
+			paths = append(paths, placement.Spec.WASMPath)
+		}
+	}
+	return paths
 }
 
 func warm(ctx context.Context, cacheDir string, roots []string) error {
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return err
 	}
-	if err := os.Setenv("PULP_WAZERO_CACHE", cacheDir); err != nil {
-		return err
-	}
 	paths, err := wasmPaths(roots)
 	if err != nil {
 		return err
 	}
-	runtime := host.NewRuntimeWithPersistentCompilationCache(ctx, wazero.NewRuntimeConfig())
+	cache, err := wazero.NewCompilationCacheWithDir(cacheDir)
+	if err != nil {
+		return err
+	}
+	defer cache.Close(ctx)
+	// Supervised capability-bearing cells are interruptible; the shared
+	// import-free runtime is not. Wazero includes this flag in its module ID,
+	// so warming only the default mode leaves most production cells cold.
+	for _, interruptible := range []bool{false, true} {
+		if err := warmMode(ctx, cache, paths, interruptible); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("warmed %d WASM modules in both execution modes in %s\n", len(paths), cacheDir)
+	return nil
+}
+
+func warmMode(ctx context.Context, cache wazero.CompilationCache, paths []string, interruptible bool) error {
+	runtime := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig().
+		WithCompilationCache(cache).WithCloseOnContextDone(interruptible))
 	defer runtime.Close(ctx)
 	for _, path := range paths {
 		wasm, readErr := os.ReadFile(path)
@@ -58,7 +114,6 @@ func warm(ctx context.Context, cacheDir string, roots []string) error {
 			return fmt.Errorf("close %s: %w", path, closeErr)
 		}
 	}
-	fmt.Printf("warmed %d WASM modules in %s\n", len(paths), cacheDir)
 	return nil
 }
 

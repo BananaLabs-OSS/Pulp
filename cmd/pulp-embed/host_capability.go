@@ -14,6 +14,16 @@ static void pulp_embed_host_release(PulpEmbedHostRelease release,
 	void *context, PulpEmbedBuffer *buffer) {
 	release(context, buffer);
 }
+
+static int32_t pulp_embed_host_dispatch_v2(PulpEmbedHostDispatchV2 dispatch,
+	void *context, uint64_t principal_id,
+	const void *application_id, size_t application_id_len,
+	const void *service, size_t service_len,
+	const void *request, size_t request_len,
+	PulpEmbedBuffer *response, PulpEmbedBuffer *error) {
+	return dispatch(context, principal_id, application_id, application_id_len,
+		service, service_len, request, request_len, response, error);
+}
 */
 import "C"
 
@@ -42,9 +52,16 @@ type nativeHostAPI struct {
 	release  C.PulpEmbedHostRelease
 }
 
+type nativeHostAPIV2 struct {
+	context  unsafe.Pointer
+	dispatch C.PulpEmbedHostDispatchV2
+	release  C.PulpEmbedHostRelease
+}
+
 var installedHostAPI struct {
 	sync.RWMutex
-	api *nativeHostAPI
+	api   *nativeHostAPI
+	apiV2 *nativeHostAPIV2
 }
 
 func init() {
@@ -82,7 +99,7 @@ func engineHostCall(ctx context.Context, module api.Module,
 	if !ok {
 		return 2
 	}
-	response, diagnostic, status := dispatchEngineHost(
+	response, diagnostic, status := dispatchEngineHost(ctx,
 		append([]byte(nil), service...), append([]byte(nil), request...))
 	if len(response) > maxResponseBytes || len(diagnostic) > maxErrorBytes {
 		return 3
@@ -96,10 +113,34 @@ func engineHostCall(ctx context.Context, module api.Module,
 	return status
 }
 
-func dispatchEngineHost(service, request []byte) ([]byte, []byte, uint32) {
+func dispatchEngineHost(ctx context.Context, service, request []byte) ([]byte, []byte, uint32) {
 	installedHostAPI.RLock()
 	host := installedHostAPI.api
+	hostV2 := installedHostAPI.apiV2
 	installedHostAPI.RUnlock()
+	if hostV2 != nil && hostV2.dispatch != nil {
+		principal, principalOK := ctx.Value(embedPrincipalContextKey{}).(uint64)
+		applicationID, applicationOK := ctx.Value(embedApplicationIDContextKey{}).(string)
+		if !principalOK || principal == 0 || !applicationOK {
+			return nil, []byte("native engine caller identity is unavailable"), 4
+		}
+		var response, diagnostic C.PulpEmbedBuffer
+		status := C.pulp_embed_host_dispatch_v2(hostV2.dispatch, hostV2.context,
+			C.uint64_t(principal), unsafe.Pointer(unsafe.StringData(applicationID)), C.size_t(len(applicationID)),
+			unsafe.Pointer(unsafe.SliceData(service)), C.size_t(len(service)),
+			unsafe.Pointer(unsafe.SliceData(request)), C.size_t(len(request)), &response, &diagnostic)
+		defer releaseNativeBufferV2(hostV2, &response)
+		defer releaseNativeBufferV2(hostV2, &diagnostic)
+		responseBytes, err := copyNativeBuffer(response, maxResponseBytes, "native engine response")
+		if err != nil {
+			return nil, []byte(err.Error()), 3
+		}
+		diagnosticBytes, err := copyNativeBuffer(diagnostic, maxErrorBytes, "native engine diagnostic")
+		if err != nil {
+			return nil, []byte(err.Error()), 3
+		}
+		return responseBytes, diagnosticBytes, uint32(status)
+	}
 	if host == nil || host.dispatch == nil {
 		return nil, []byte("native engine host API is not installed"), 4
 	}
@@ -121,6 +162,12 @@ func dispatchEngineHost(service, request []byte) ([]byte, []byte, uint32) {
 	return responseBytes, diagnosticBytes, uint32(status)
 }
 
+func releaseNativeBufferV2(host *nativeHostAPIV2, buffer *C.PulpEmbedBuffer) {
+	if host.release != nil && (buffer.data != nil || buffer.len != 0) {
+		C.pulp_embed_host_release(host.release, host.context, buffer)
+	}
+}
+
 func copyNativeBuffer(buffer C.PulpEmbedBuffer, limit int, label string) ([]byte, error) {
 	if uint64(buffer.len) > uint64(limit) {
 		return nil, fmt.Errorf("%s exceeds its embedding limit", label)
@@ -132,6 +179,36 @@ func copyNativeBuffer(buffer C.PulpEmbedBuffer, limit int, label string) ([]byte
 		return nil, errors.New(label + " pointer is null")
 	}
 	return C.GoBytes(buffer.data, C.int(buffer.len)), nil
+}
+
+//export PulpEmbedSetHostApiV2
+func PulpEmbedSetHostApiV2(host *C.PulpEmbedHostApiV2, errorOut *C.PulpEmbedBuffer) C.int32_t {
+	clearBuffer(errorOut)
+	if host == nil {
+		if embeddedApps.active() != 0 {
+			return putError(errorOut, errors.New("host API cannot be cleared while Pulp applications are active"))
+		}
+		installedHostAPI.Lock()
+		installedHostAPI.apiV2 = nil
+		installedHostAPI.Unlock()
+		return 0
+	}
+	if uint64(host.struct_size) < uint64(C.sizeof_PulpEmbedHostApiV2) {
+		return putError(errorOut, errors.New("host API v2 structure is too small"))
+	}
+	if host.abi_version != C.PULP_EMBED_HOST_ABI_VERSION_V2 {
+		return putError(errorOut, fmt.Errorf("unsupported host API v2 version %d", uint32(host.abi_version)))
+	}
+	if host.dispatch == nil || host.release == nil {
+		return putError(errorOut, errors.New("host API v2 dispatch and release callbacks are required"))
+	}
+	if embeddedApps.active() != 0 {
+		return putError(errorOut, errors.New("host API cannot be replaced while Pulp applications are active"))
+	}
+	installedHostAPI.Lock()
+	installedHostAPI.apiV2 = &nativeHostAPIV2{context: host.context, dispatch: host.dispatch, release: host.release}
+	installedHostAPI.Unlock()
+	return 0
 }
 
 func releaseNativeBuffer(host *nativeHostAPI, buffer *C.PulpEmbedBuffer) {

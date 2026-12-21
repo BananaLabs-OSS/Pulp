@@ -11,6 +11,7 @@ type identityFixture struct {
 	appName, script, config, wasm string
 	placements                    int
 	fused                         bool
+	idleTicks                     bool
 }
 
 func writeIdentityFixture(t *testing.T, root string, f identityFixture) string {
@@ -29,7 +30,7 @@ func writeIdentityFixture(t *testing.T, root string, f identityFixture) string {
 	}
 	writeAppFile(t, root, "engine.wasm", f.wasm)
 	engineDigest := sha256.Sum256([]byte(f.wasm))
-	writeAppFile(t, root, "engine.cell.toml", fmt.Sprintf("name=\"engine\"\nversion=\"1\"\nwasm=\"engine.wasm\"\nwasm_sha256=\"%x\"\nprovides=[\"engine.v1\"]\n[config]\n%s\n", engineDigest, f.config))
+	writeAppFile(t, root, "engine.cell.toml", fmt.Sprintf("name=\"engine\"\nversion=\"1\"\nwasm=\"engine.wasm\"\nwasm_sha256=\"%x\"\nprovides=[\"engine.v1\"]\nidle_ticks=%t\n[config]\n%s\n", engineDigest, f.idleTicks, f.config))
 	writeAppFile(t, root, "lua.wasm", "lua-wasm-v1")
 	luaDigest := sha256.Sum256([]byte("lua-wasm-v1"))
 	writeAppFile(t, root, "lua.cell.toml", fmt.Sprintf("name=\"lua\"\nversion=\"1\"\nwasm=\"lua.wasm\"\nwasm_sha256=\"%x\"\nprovides=[\"orchestrator.dispatch\"]\nconsumes=[\"engine.v1\"]\ndepends_on=[\"engine\"]\n", luaDigest))
@@ -74,6 +75,7 @@ func TestApplicationCompositionIdentityIsPathIndependentAndSemantic(t *testing.T
 		{"application", identityFixture{appName: "other"}},
 		{"orchestration", identityFixture{script: "return false\n"}},
 		{"cell-config", identityFixture{config: "mode = \"two\""}},
+		{"idle-ticks", identityFixture{idleTicks: true}},
 		{"cell-wasm", identityFixture{wasm: "engine-wasm-v2"}},
 		{"placements", identityFixture{placements: 2}},
 		{"fusion", identityFixture{fused: true}},

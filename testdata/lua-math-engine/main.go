@@ -8,7 +8,10 @@ import (
 )
 
 func init() {
+	var ticks uint64
+	pulp.OnTick(func(uint64) error { ticks++; return nil })
 	pulp.OnInit(func([]byte) error {
+		pulp.Provide("math.ticks", func([]byte) ([]byte, error) { return msgpack.Marshal(ticks) })
 		pulp.Provide("math.double", func(input []byte) ([]byte, error) {
 			var request struct {
 				Value int64 `msgpack:"value"`

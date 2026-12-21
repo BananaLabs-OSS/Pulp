@@ -154,6 +154,18 @@ func (c *ModuleCache) acquire(ctx context.Context, scope *ModuleCacheScope, key 
 		return nil, ErrModuleCacheClosed
 	}
 	entry := c.entries[key]
+	if entry != nil && entry.compiled != nil && entry.err == nil {
+		// Completed entries cannot change while this lock is held. Take the
+		// lease before Evict/Close can retire the code, without an already-ready
+		// channel wait and a second trip through the cache mutex.
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		entry.refs++
+		c.mu.Unlock()
+		return &CachedModule{cache: c, key: key, entry: entry, scope: scope}, nil
+	}
 	if entry == nil {
 		entry = &moduleCacheEntry{ready: make(chan struct{})}
 		c.entries[key] = entry
@@ -167,9 +179,15 @@ func (c *ModuleCache) acquire(ctx context.Context, scope *ModuleCacheScope, key 
 		entry.compiled, entry.err = compiled, err
 		close(entry.ready)
 		if err != nil {
-			delete(c.entries, key)
+			if c.entries[key] == entry {
+				delete(c.entries, key)
+			}
 		} else if c.closed || entry.evicted {
-			delete(c.entries, key)
+			// Evict may have allowed a replacement compile for this key while
+			// the old compile was in flight. Never delete that newer entry.
+			if c.entries[key] == entry {
+				delete(c.entries, key)
+			}
 			closeNow = entry.compiled
 		}
 		c.mu.Unlock()
@@ -235,7 +253,7 @@ func (m *CachedModule) Instantiate(ctx context.Context, config wazero.ModuleConf
 	m.instantiated = true
 	m.mu.Unlock()
 
-	module, err := m.scope.runtime.InstantiateModule(ctx, m.entry.compiled, config)
+	module, err := m.scope.runtime.InstantiateModule(withGuestMemoryAllocator(ctx), m.entry.compiled, config)
 	if err != nil {
 		_ = m.release(context.Background())
 		return nil, fmt.Errorf("instantiate wasm: %w", err)

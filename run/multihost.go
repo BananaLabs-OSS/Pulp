@@ -189,6 +189,7 @@ const (
 	multiHostNew multiHostState = iota
 	multiHostRunning
 	multiHostStopped
+	multiHostDraining
 )
 
 var (
@@ -223,7 +224,7 @@ func (s *MultiHostSupervisor) Start(ctx context.Context, hostPath string) error 
 	defer s.mu.Unlock()
 
 	switch s.state {
-	case multiHostRunning:
+	case multiHostRunning, multiHostDraining:
 		return ErrMultiHostRunning
 	case multiHostStopped:
 		return ErrMultiHostStopped
@@ -269,8 +270,10 @@ func (s *MultiHostSupervisor) Start(ctx context.Context, hostPath string) error 
 }
 
 func (s *MultiHostSupervisor) startFailure(cause error, started []ApplicationRuntime) error {
-	rollbackErr := shutdownRuntimes(context.Background(), started)
+	remaining, rollbackErr := shutdownRuntimes(context.Background(), started)
 	if rollbackErr != nil {
+		s.runtimes = remaining
+		s.state = multiHostDraining
 		return errors.Join(cause, fmt.Errorf("rollback application host: %w", rollbackErr))
 	}
 	return cause
@@ -286,21 +289,27 @@ func (s *MultiHostSupervisor) Shutdown(ctx context.Context) error {
 	if s.state == multiHostStopped || s.state == multiHostNew {
 		return nil
 	}
-	err := shutdownRuntimes(ctx, s.runtimes)
-	s.runtimes = nil
-	s.state = multiHostStopped
+	remaining, err := shutdownRuntimes(ctx, s.runtimes)
+	s.runtimes = remaining
+	if len(remaining) != 0 {
+		s.state = multiHostDraining
+	} else {
+		s.state = multiHostStopped
+	}
 	return err
 }
 
-func shutdownRuntimes(ctx context.Context, runtimes []ApplicationRuntime) error {
+func shutdownRuntimes(ctx context.Context, runtimes []ApplicationRuntime) ([]ApplicationRuntime, error) {
 	var errs []error
+	var remaining []ApplicationRuntime
 	for index := len(runtimes) - 1; index >= 0; index-- {
 		runtime := runtimes[index]
 		if err := runtime.Shutdown(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("shutdown application %s: %w", runtime.Identity(), err))
+			remaining = append([]ApplicationRuntime{runtime}, remaining...)
 		}
 	}
-	return errors.Join(errs...)
+	return remaining, errors.Join(errs...)
 }
 
 func canonicalHostedApplications(apps []HostedApplication) ([]HostedApplication, error) {

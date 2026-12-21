@@ -56,11 +56,15 @@ func (c *providerCapture) get() run.ApplicationProviderAccess {
 }
 
 type embeddedApplication struct {
-	mu      sync.Mutex
-	runtime run.DirectApplicationRuntime
-	capture *providerCapture
-	closed  bool
+	mu         sync.Mutex
+	runtime    run.DirectApplicationRuntime
+	capture    *providerCapture
+	closed     bool
+	instanceID string
 }
+
+type embedPrincipalContextKey struct{}
+type embedApplicationIDContextKey struct{}
 
 type bridgeRegistry struct {
 	mu      sync.Mutex
@@ -149,7 +153,7 @@ func (r *bridgeRegistry) start(appPath, storageRoot, instanceID string, timeoutM
 		handle = r.next
 		r.next++
 	}
-	r.entries[handle] = &embeddedApplication{runtime: runtime, capture: capture}
+	r.entries[handle] = &embeddedApplication{runtime: runtime, capture: capture, instanceID: instanceID}
 	r.mu.Unlock()
 	return handle, nil
 }
@@ -196,6 +200,8 @@ func (r *bridgeRegistry) call(handle uint64, cell, provider string, request []by
 		return nil, errors.New("Pulp application provider access is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), duration)
+	ctx = context.WithValue(ctx, embedPrincipalContextKey{}, handle)
+	ctx = context.WithValue(ctx, embedApplicationIDContextKey{}, entry.instanceID)
 	response, err := access.CallProvider(ctx, cell, provider, append([]byte(nil), request...))
 	cancel()
 	if err != nil {

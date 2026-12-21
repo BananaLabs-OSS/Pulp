@@ -4,6 +4,8 @@
 package product
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +15,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/BananaLabs-OSS/Pulp/browser"
 	"github.com/BananaLabs-OSS/Pulp/internal/manifest"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 const SchemaV1 = "pulp.product/v1"
@@ -57,9 +61,24 @@ type Host struct {
 }
 
 type Surface struct {
-	ID   string `json:"id"`
-	Kind string `json:"kind"`
-	Root string `json:"root"`
+	ID        string           `json:"id"`
+	Kind      string           `json:"kind"`
+	Root      string           `json:"root"`
+	Execution SurfaceExecution `json:"execution,omitempty"`
+}
+
+type SurfaceExecution struct {
+	Mode         string                 `json:"mode,omitempty"`
+	Cells        []BrowserCell          `json:"cells,omitempty"`
+	Capabilities CapabilityRequirements `json:"capabilities,omitempty"`
+}
+
+type BrowserCell struct {
+	ID       string         `json:"id"`
+	Manifest string         `json:"manifest,omitempty"`
+	Asset    string         `json:"asset,omitempty"`
+	Group    string         `json:"group,omitempty"`
+	Config   map[string]any `json:"config,omitempty"`
 }
 
 type PlannedApplication struct {
@@ -89,29 +108,57 @@ const LaunchSchemaV1 = "pulp.product-launch/v1"
 // shells. It contains no shell-specific behavior: the shell starts Host,
 // waits for HealthPath, and opens EntrypointPath when it has a visual surface.
 type LaunchContract struct {
-	Schema         string                 `json:"schema"`
-	Product        string                 `json:"product"`
-	Name           string                 `json:"name"`
-	Version        string                 `json:"version"`
-	Mode           string                 `json:"mode"`
-	Host           string                 `json:"host"`
-	HealthPath     string                 `json:"health_path"`
-	EntrypointPath string                 `json:"entrypoint_path"`
-	Application    string                 `json:"application"`
-	Surface        Surface                `json:"surface"`
-	Capabilities   CapabilityRequirements `json:"capabilities"`
-	Integrations   []string               `json:"optional_integrations,omitempty"`
+	Schema          string                 `json:"schema"`
+	Product         string                 `json:"product"`
+	Name            string                 `json:"name"`
+	Version         string                 `json:"version"`
+	Mode            string                 `json:"mode"`
+	Execution       string                 `json:"execution"`
+	Host            string                 `json:"host,omitempty"`
+	HealthPath      string                 `json:"health_path,omitempty"`
+	EntrypointPath  string                 `json:"entrypoint_path"`
+	Application     string                 `json:"application"`
+	Surface         Surface                `json:"surface"`
+	BrowserManifest string                 `json:"browser_manifest,omitempty"`
+	Capabilities    CapabilityRequirements `json:"capabilities"`
+	Integrations    []string               `json:"optional_integrations,omitempty"`
 }
 
 // Assembly is the deterministic, runnable output produced from a product
 // plan. The generated host manifest delegates execution to Pulp's ordinary
 // multi-application supervisor; products do not introduce a second runtime.
 type Assembly struct {
-	Root           string  `json:"root"`
-	HostManifest   string  `json:"host_manifest"`
-	PlanManifest   string  `json:"plan_manifest"`
-	LaunchManifest string  `json:"launch_manifest"`
-	Surface        Surface `json:"surface"`
+	Root            string  `json:"root"`
+	HostManifest    string  `json:"host_manifest,omitempty"`
+	PlanManifest    string  `json:"plan_manifest"`
+	LaunchManifest  string  `json:"launch_manifest"`
+	Surface         Surface `json:"surface"`
+	BrowserManifest string  `json:"browser_manifest,omitempty"`
+}
+
+const BrowserManifestSchemaV1 = "pulp.browser-product/v1"
+
+type BrowserManifest struct {
+	Schema       string                 `json:"schema"`
+	Product      string                 `json:"product"`
+	Version      string                 `json:"version"`
+	Capabilities CapabilityRequirements `json:"capabilities"`
+	Cells        []BrowserPlannedCell   `json:"cells"`
+}
+
+type BrowserPlannedCell struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Version        string   `json:"version"`
+	Asset          string   `json:"asset"`
+	SHA256         string   `json:"sha256"`
+	Provides       []string `json:"provides"`
+	Consumes       []string `json:"consumes,omitempty"`
+	DependsOn      []string `json:"depends_on,omitempty"`
+	Group          string   `json:"group"`
+	Config         string   `json:"config,omitempty"`
+	MaxMemoryPages uint32   `json:"max_memory_pages,omitempty"`
+	CallTimeoutMS  uint32   `json:"call_timeout_ms,omitempty"`
 }
 
 func Load(path string) (Descriptor, error) {
@@ -141,12 +188,6 @@ func (d Descriptor) Validate() error {
 	if strings.TrimSpace(d.Name) == "" || strings.TrimSpace(d.Version) == "" {
 		return errors.New("product name and version are required")
 	}
-	if err := relativePath("host.module", d.Host.Module); err != nil {
-		return err
-	}
-	if len(d.Applications) == 0 {
-		return errors.New("at least one product application is required")
-	}
 	applications := map[string]bool{}
 	for index, application := range d.Applications {
 		if !identityPattern.MatchString(application.ID) || applications[application.ID] {
@@ -169,13 +210,12 @@ func (d Descriptor) Validate() error {
 			seenDependency[dependency] = true
 		}
 	}
-	if !applications[d.Entrypoint.Application] {
-		return errors.New("entrypoint must select a declared application")
-	}
 	if len(d.Surfaces) == 0 {
 		return errors.New("at least one product surface is required")
 	}
 	seen := map[string]bool{}
+	needsHost := false
+	entryExecution := ""
 	for _, surface := range d.Surfaces {
 		if !identityPattern.MatchString(surface.ID) || seen[surface.ID] {
 			return fmt.Errorf("invalid or duplicate product surface %q", surface.ID)
@@ -191,9 +231,64 @@ func (d Descriptor) Validate() error {
 				return err
 			}
 		}
+		mode := executionMode(surface)
+		if mode == "host" {
+			needsHost = true
+		}
+		if surface.ID == d.Entrypoint.Surface {
+			entryExecution = mode
+		}
+		if mode != "host" && mode != "browser-local" {
+			return fmt.Errorf("unsupported surface execution mode %q", mode)
+		}
+		if mode == "host" && len(surface.Execution.Cells) != 0 {
+			return fmt.Errorf("host surface %q cannot declare browser cells", surface.ID)
+		}
+		if mode == "browser-local" && len(surface.Execution.Cells) == 0 {
+			return fmt.Errorf("browser-local surface %q must declare at least one cell", surface.ID)
+		}
+		cellIDs := map[string]bool{}
+		for _, cell := range surface.Execution.Cells {
+			if !identityPattern.MatchString(cell.ID) || cellIDs[cell.ID] {
+				return fmt.Errorf("surface %q has invalid or duplicate browser cell %q", surface.ID, cell.ID)
+			}
+			cellIDs[cell.ID] = true
+			if cell.Group != "" && !identityPattern.MatchString(cell.Group) {
+				return fmt.Errorf("surface %q has invalid browser execution group %q", surface.ID, cell.Group)
+			}
+			if err := relativePath("browser cell manifest", cell.Manifest); err != nil {
+				return err
+			}
+			if cell.Asset != "" {
+				if err := relativePath("browser cell asset", cell.Asset); err != nil {
+					return err
+				}
+			}
+		}
+		if err := validateCapabilities(surface.Execution.Capabilities); err != nil {
+			return fmt.Errorf("surface %q: %w", surface.ID, err)
+		}
 	}
 	if !seen[d.Entrypoint.Surface] {
 		return errors.New("entrypoint must select a declared surface")
+	}
+	if needsHost {
+		if err := relativePath("host.module", d.Host.Module); err != nil {
+			return err
+		}
+		if len(d.Applications) == 0 {
+			return errors.New("host products require at least one application")
+		}
+	} else if d.Host.Module != "" {
+		if err := relativePath("host.module", d.Host.Module); err != nil {
+			return err
+		}
+	}
+	if entryExecution == "host" && !applications[d.Entrypoint.Application] {
+		return errors.New("host entrypoint must select a declared application")
+	}
+	if entryExecution == "browser-local" && d.Entrypoint.Application != "" && !applications[d.Entrypoint.Application] {
+		return errors.New("browser entrypoint application is not declared")
 	}
 	if d.Entrypoint.Path != "" && !strings.HasPrefix(d.Entrypoint.Path, "/") {
 		return errors.New("entrypoint path must be absolute within its surface")
@@ -242,9 +337,12 @@ func Resolve(path string) (Plan, error) {
 		}
 		applications = append(applications, PlannedApplication{ID: application.ID, Manifest: manifest, Instance: instance, Dependencies: append([]string(nil), application.Dependencies...)})
 	}
-	hostModule, err := resolve("host.module", descriptor.Host.Module)
-	if err != nil {
-		return Plan{}, err
+	var hostModule string
+	if descriptor.Host.Module != "" {
+		hostModule, err = resolve("host.module", descriptor.Host.Module)
+		if err != nil {
+			return Plan{}, err
+		}
 	}
 	surfaces := append([]Surface(nil), descriptor.Surfaces...)
 	for index := range surfaces {
@@ -256,6 +354,14 @@ func Resolve(path string) (Plan, error) {
 			return Plan{}, err
 		}
 		surfaces[index].Root = resolved
+		for cellIndex := range surfaces[index].Execution.Cells {
+			cell := &surfaces[index].Execution.Cells[cellIndex]
+			resolved, err := resolve("browser cell "+cell.ID, cell.Manifest)
+			if err != nil {
+				return Plan{}, err
+			}
+			cell.Manifest = resolved
+		}
 	}
 	extensions := append([]string(nil), descriptor.Host.Extensions...)
 	sort.Strings(extensions)
@@ -303,6 +409,7 @@ func assemble(descriptorPath, outputRoot, surfaceID string, frozen bool) (Assemb
 	if selected == nil {
 		return Assembly{}, fmt.Errorf("product surface %q is not declared", surfaceID)
 	}
+	browserLocal := executionMode(*selected) == "browser-local"
 	root, err := filepath.Abs(outputRoot)
 	if err != nil {
 		return Assembly{}, fmt.Errorf("assembly root: %w", err)
@@ -313,8 +420,10 @@ func assemble(descriptorPath, outputRoot, surfaceID string, frozen bool) (Assemb
 	mode := "linked"
 	if frozen {
 		mode = "frozen"
-		if err := freezeApplications(&plan, root); err != nil {
-			return Assembly{}, err
+		if !browserLocal {
+			if err := freezeApplications(&plan, root); err != nil {
+				return Assembly{}, err
+			}
 		}
 		if err := copyProductFile(filepath.Dir(plan.Descriptor), root, plan.Descriptor); err != nil {
 			return Assembly{}, fmt.Errorf("freeze product descriptor: %w", err)
@@ -330,13 +439,16 @@ func assemble(descriptorPath, outputRoot, surfaceID string, frozen bool) (Assemb
 	hostPath := filepath.Join(root, "pulp.host.toml")
 	planPath := filepath.Join(root, "pulp.product.plan.json")
 	launchPath := filepath.Join(root, "pulp.product.launch.json")
-	hostBody, err := renderHost(plan, root)
-	if err != nil {
-		return Assembly{}, err
+	var hostBody []byte
+	if !browserLocal {
+		hostBody, err = renderHost(plan, root)
+		if err != nil {
+			return Assembly{}, err
+		}
 	}
 	recordedPlan := plan
 	recordedPlan.Applications = append([]PlannedApplication(nil), plan.Applications...)
-	recordedPlan.Surfaces = append([]Surface(nil), plan.Surfaces...)
+	recordedPlan.Surfaces = cloneSurfaces(plan.Surfaces)
 	launchSurface := *selected
 	if frozen {
 		recordedPlan.Descriptor = "pulp.product.json"
@@ -349,6 +461,9 @@ func assemble(descriptorPath, outputRoot, surfaceID string, frozen bool) (Assemb
 			recordedPlan.Applications[index].Manifest = filepath.ToSlash(relative)
 		}
 		for index := range recordedPlan.Surfaces {
+			for cellIndex := range recordedPlan.Surfaces[index].Execution.Cells {
+				recordedPlan.Surfaces[index].Execution.Cells[cellIndex].Manifest = ""
+			}
 			if recordedPlan.Surfaces[index].ID == selected.ID {
 				recordedPlan.Surfaces[index].Root = selected.Root
 			} else {
@@ -356,6 +471,11 @@ func assemble(descriptorPath, outputRoot, surfaceID string, frozen bool) (Assemb
 			}
 		}
 		launchSurface.Root = selected.Root
+	}
+	if browserLocal {
+		// The browser manifest is the runtime authority. Source manifest paths
+		// are build inputs and must not leak into a frozen launch contract.
+		launchSurface.Execution.Cells = nil
 	}
 	planBody, err := json.MarshalIndent(recordedPlan, "", "  ")
 	if err != nil {
@@ -366,19 +486,29 @@ func assemble(descriptorPath, outputRoot, surfaceID string, frozen bool) (Assemb
 	if entrypointPath == "" {
 		entrypointPath = "/"
 	}
-	launch := LaunchContract{Schema: LaunchSchemaV1, Product: plan.ID, Name: plan.Name, Version: plan.Version, Mode: mode,
-		Host: filepath.Base(hostPath), HealthPath: "/_pulp/health", EntrypointPath: entrypointPath, Application: plan.Entrypoint.Application,
+	execution := executionMode(*selected)
+	launch := LaunchContract{Schema: LaunchSchemaV1, Product: plan.ID, Name: plan.Name, Version: plan.Version, Mode: mode, Execution: execution,
+		EntrypointPath: entrypointPath, Application: plan.Entrypoint.Application,
 		Surface: launchSurface, Capabilities: plan.Capabilities, Integrations: append([]string(nil), plan.Integrations...)}
+	if browserLocal {
+		launch.Capabilities = selected.Execution.Capabilities
+		launch.BrowserManifest = filepath.ToSlash(filepath.Join(selected.Root, "pulp", "pulp.browser.json"))
+	} else {
+		launch.Host = filepath.Base(hostPath)
+		launch.HealthPath = "/_pulp/health"
+	}
 	launchBody, err := json.MarshalIndent(launch, "", "  ")
 	if err != nil {
 		return Assembly{}, fmt.Errorf("encode launch contract: %w", err)
 	}
 	launchBody = append(launchBody, '\n')
-	if err := atomicWriteValidated(hostPath, hostBody, 0o644, func(candidate string) error {
-		_, err := manifest.LoadHost(candidate)
-		return err
-	}); err != nil {
-		return Assembly{}, err
+	if !browserLocal {
+		if err := atomicWriteValidated(hostPath, hostBody, 0o644, func(candidate string) error {
+			_, err := manifest.LoadHost(candidate)
+			return err
+		}); err != nil {
+			return Assembly{}, err
+		}
 	}
 	if err := atomicWrite(planPath, planBody, 0o644); err != nil {
 		return Assembly{}, err
@@ -386,7 +516,177 @@ func assemble(descriptorPath, outputRoot, surfaceID string, frozen bool) (Assemb
 	if err := atomicWrite(launchPath, launchBody, 0o644); err != nil {
 		return Assembly{}, err
 	}
-	return Assembly{Root: root, HostManifest: hostPath, PlanManifest: planPath, LaunchManifest: launchPath, Surface: launchSurface}, nil
+	assembly := Assembly{Root: root, PlanManifest: planPath, LaunchManifest: launchPath, Surface: launchSurface}
+	if browserLocal {
+		browserManifest, err := assembleBrowserRuntime(plan.ID, plan.Version, *selected, root)
+		if err != nil {
+			return Assembly{}, err
+		}
+		assembly.BrowserManifest = browserManifest
+	} else {
+		assembly.HostManifest = hostPath
+	}
+	return assembly, nil
+}
+
+func executionMode(surface Surface) string {
+	if surface.Execution.Mode == "" {
+		return "host"
+	}
+	return surface.Execution.Mode
+}
+
+func cloneSurfaces(input []Surface) []Surface {
+	result := make([]Surface, len(input))
+	for index, surface := range input {
+		result[index] = surface
+		result[index].Execution.Cells = append([]BrowserCell(nil), surface.Execution.Cells...)
+		result[index].Execution.Capabilities.Required = append([]string(nil), surface.Execution.Capabilities.Required...)
+		result[index].Execution.Capabilities.Optional = append([]string(nil), surface.Execution.Capabilities.Optional...)
+	}
+	return result
+}
+
+func assembleBrowserRuntime(productID, version string, surface Surface, root string) (string, error) {
+	runtimeRoot := filepath.Join(root, surface.Root, "pulp")
+	if err := os.MkdirAll(runtimeRoot, 0o755); err != nil {
+		return "", err
+	}
+	if err := atomicWrite(filepath.Join(runtimeRoot, "runtime.mjs"), browser.Runtime, 0o644); err != nil {
+		return "", err
+	}
+	if err := atomicWrite(filepath.Join(runtimeRoot, "msgpack.mjs"), browser.MessagePack, 0o644); err != nil {
+		return "", err
+	}
+	if err := atomicWrite(filepath.Join(runtimeRoot, "worker.mjs"), browser.Worker, 0o644); err != nil {
+		return "", err
+	}
+	result := BrowserManifest{Schema: BrowserManifestSchemaV1, Product: productID, Version: version, Capabilities: surface.Execution.Capabilities}
+	for _, declared := range surface.Execution.Cells {
+		spec, err := manifest.Load(declared.Manifest)
+		if err != nil {
+			return "", fmt.Errorf("browser cell %q: %w", declared.ID, err)
+		}
+		if len(spec.Capabilities) != 0 || len(spec.HostConsumes) != 0 {
+			return "", fmt.Errorf("browser cell %q requires unavailable host capabilities", declared.ID)
+		}
+		wasm, err := os.ReadFile(spec.WASMPath)
+		if err != nil {
+			return "", err
+		}
+		digest := fmt.Sprintf("%x", sha256.Sum256(wasm))
+		if spec.WASMSHA256 != "" && digest != spec.WASMSHA256 {
+			return "", fmt.Errorf("browser cell %q WASM SHA-256 mismatch", declared.ID)
+		}
+		asset := declared.Asset
+		if asset == "" {
+			asset = filepath.ToSlash(filepath.Join("pulp", "cells", declared.ID+".wasm"))
+		}
+		destination := filepath.Join(root, surface.Root, filepath.FromSlash(asset))
+		if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+			return "", err
+		}
+		if err := atomicWrite(destination, wasm, 0o644); err != nil {
+			return "", err
+		}
+		group := declared.Group
+		if group == "" {
+			group = declared.ID
+		}
+		config := make(map[string]any, len(spec.Config)+len(declared.Config))
+		for key, value := range spec.Config {
+			config[key] = value
+		}
+		for key, value := range declared.Config {
+			config[key] = value
+		}
+		configBytes, err := msgpack.Marshal(config)
+		if err != nil {
+			return "", fmt.Errorf("encode browser cell %q config: %w", declared.ID, err)
+		}
+		result.Cells = append(result.Cells, BrowserPlannedCell{ID: declared.ID, Name: spec.Name, Version: spec.Version, Asset: asset, SHA256: digest, Provides: append([]string(nil), spec.Provides...), Consumes: append([]string(nil), spec.Consumes...), DependsOn: append([]string(nil), spec.DependsOn...), Group: group, Config: base64.StdEncoding.EncodeToString(configBytes), MaxMemoryPages: spec.MaxMemoryPages, CallTimeoutMS: spec.CallTimeoutMS})
+	}
+	if err := validateBrowserGroups(result.Cells); err != nil {
+		return "", err
+	}
+	ordered, orderErr := orderBrowserCells(result.Cells)
+	if orderErr != nil {
+		return "", orderErr
+	}
+	result.Cells = ordered
+	body, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(runtimeRoot, "pulp.browser.json")
+	if err := atomicWrite(path, append(body, '\n'), 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func validateBrowserGroups(cells []BrowserPlannedCell) error {
+	byName, providers := map[string]BrowserPlannedCell{}, map[string][]BrowserPlannedCell{}
+	for _, cell := range cells {
+		if _, exists := byName[cell.Name]; exists {
+			return fmt.Errorf("duplicate browser cell name %q", cell.Name)
+		}
+		byName[cell.Name] = cell
+		for _, provider := range cell.Provides {
+			providers[provider] = append(providers[provider], cell)
+		}
+	}
+	for _, cell := range cells {
+		for _, dependency := range cell.DependsOn {
+			target, ok := byName[dependency]
+			if !ok || target.Group != cell.Group {
+				return fmt.Errorf("browser cell %q dependency %q is outside its execution group", cell.ID, dependency)
+			}
+		}
+		for _, consumed := range cell.Consumes {
+			found := false
+			for _, target := range providers[consumed] {
+				if target.Group == cell.Group {
+					found = true
+				}
+			}
+			if !found {
+				return fmt.Errorf("browser cell %q consumes unavailable provider %q in group %q", cell.ID, consumed, cell.Group)
+			}
+		}
+	}
+	return nil
+}
+
+func orderBrowserCells(cells []BrowserPlannedCell) ([]BrowserPlannedCell, error) {
+	remaining := append([]BrowserPlannedCell(nil), cells...)
+	ready := map[string]bool{}
+	result := make([]BrowserPlannedCell, 0, len(cells))
+	for len(remaining) != 0 {
+		progress := false
+		for index := 0; index < len(remaining); {
+			cell := remaining[index]
+			eligible := true
+			for _, dependency := range cell.DependsOn {
+				if !ready[dependency] {
+					eligible = false
+					break
+				}
+			}
+			if !eligible {
+				index++
+				continue
+			}
+			result = append(result, cell)
+			ready[cell.Name] = true
+			remaining = append(remaining[:index], remaining[index+1:]...)
+			progress = true
+		}
+		if !progress {
+			return nil, errors.New("browser execution groups contain a dependency cycle")
+		}
+	}
+	return result, nil
 }
 
 func copyProductTree(sourceRoot, destinationRoot string) error {

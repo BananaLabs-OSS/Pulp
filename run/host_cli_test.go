@@ -65,6 +65,7 @@ func TestHostedApplicationHostStopsGatewayBeforeApplications(t *testing.T) {
 }
 
 func TestHostGatewayAddress(t *testing.T) {
+	t.Setenv("HTTP_HOST", "")
 	for _, test := range []struct {
 		requested string
 		want      string
@@ -78,6 +79,10 @@ func TestHostGatewayAddress(t *testing.T) {
 		if (err != nil) != test.wantErr || got != test.want {
 			t.Fatalf("hostGatewayAddress(%q) = (%q, %v), want (%q, error=%v)", test.requested, got, err, test.want, test.wantErr)
 		}
+	}
+	t.Setenv("HTTP_HOST", "172.16.0.10")
+	if got, err := hostGatewayAddress("7799"); err != nil || got != "172.16.0.10:7799" {
+		t.Fatalf("hostGatewayAddress with HTTP_HOST = (%q, %v)", got, err)
 	}
 }
 

@@ -2,6 +2,9 @@ name = "heartbeat"
 version = "0.1.0"
 wasm = "heartbeat.wasm"
 
+# Headless lifecycle probe: request timer steps without transport authority.
+idle_ticks = true
+
 # No provides, no consumes — heartbeat is a standalone test cell with no
 # siblings to link against.
 

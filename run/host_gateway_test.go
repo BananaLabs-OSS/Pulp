@@ -36,6 +36,9 @@ func (r *hostGatewayTestRuntime) setHTTPAddress(address string) {
 
 func TestHostGatewayRoutesExactApplicationInstancesAndStripsPrefix(t *testing.T) {
 	evolutionUpstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if got := request.Header.Get(verifiedPrincipalHeader); got != "" {
+			t.Errorf("unauthenticated gateway forwarded verified principal %q", got)
+		}
 		if got, want := request.URL.EscapedPath(), "/internal/player%2Fone"; got != want {
 			t.Errorf("Evolution upstream escaped path = %q, want %q", got, want)
 		}
@@ -143,6 +146,40 @@ func TestHostGatewayPreservesStreamingHeadersAndBody(t *testing.T) {
 	}
 	if !strings.Contains(body, "event: ready") || !strings.Contains(body, "event: done") {
 		t.Fatalf("stream body = %q", body)
+	}
+}
+
+func TestHostGatewayPreservesValidatedWebSocketOriginForScopedUpstream(t *testing.T) {
+	seen := make(chan *http.Request, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		seen <- request.Clone(request.Context())
+		writer.WriteHeader(http.StatusSwitchingProtocols)
+	}))
+	defer upstream.Close()
+
+	gateway := hostGatewayTestStart(t,
+		[]*manifest.RouteBinding{{Path: "/", Application: "app", Instance: "default"}},
+		[]ApplicationRuntime{&hostGatewayTestRuntime{
+			identity: ApplicationIdentity{ApplicationID: "app", InstanceID: "default"},
+			address:  upstream.URL,
+		}},
+	)
+	request, err := http.NewRequest(http.MethodGet, "http://"+gateway.Addr()+"/api/world", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	request.Header.Set("Origin", "https://app.example.test")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("WebSocket-shaped gateway request: %v", err)
+	}
+	response.Body.Close()
+	got := <-seen
+	want := "https://app.example.test"
+	if origin := got.Header.Get("Origin"); origin != want {
+		t.Fatalf("scoped upstream Origin = %q, want %q", origin, want)
 	}
 }
 

@@ -2,10 +2,9 @@ package run
 
 import (
 	"context"
+	"github.com/BananaLabs-OSS/Pulp/internal/testworkspace"
 	"io"
 	"log/slog"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -34,16 +33,20 @@ type luaDispatchResult struct {
 func buildLuaHarnessCell(t *testing.T, sourceDir, outputName, goCache string) string {
 	t.Helper()
 	output := filepath.Join(t.TempDir(), outputName+".wasm")
-	command := exec.Command("go", "build", "-buildvcs=false", "-buildmode=c-shared", "-o", output, ".")
-	command.Dir = sourceDir
-	command.Env = append(os.Environ(),
-		"GOOS=wasip1",
-		"GOARCH=wasm",
-		"GOCACHE="+goCache,
-	)
+	cache, err := fixtureWASIBuildCache(goCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildContext, cancelBuild := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancelBuild()
+	command := fixtureWASICommand(buildContext, sourceDir, output, cache)
+	buildStarted := time.Now()
+	t.Logf("fixture build started: %s", sourceDir)
 	if combined, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("build %s: %v\n%s", sourceDir, err, combined)
 	}
+	t.Logf("fixture build completed: %s (%s)", sourceDir, time.Since(buildStarted).Round(time.Millisecond))
+	precompileFixtureWASM(t, output)
 	return output
 }
 
@@ -51,7 +54,7 @@ func TestLuaOrchestratorCoordinatesSiblingEngines(t *testing.T) {
 	cache := t.TempDir()
 	mathWASM := buildLuaHarnessCell(t, filepath.Join("..", "testdata", "lua-math-engine"), "math-engine", cache)
 	textWASM := buildLuaHarnessCell(t, filepath.Join("..", "testdata", "lua-text-engine"), "text-engine", cache)
-	luaWASM := buildLuaHarnessCell(t, filepath.Join("..", "..", "Pulp-Lua", "pulp-cell"), "lua-orchestrator", cache)
+	luaWASM := buildLuaHarnessCell(t, testworkspace.Path("Pulp-Lua", "pulp-cell"), "lua-orchestrator", cache)
 
 	script := `
 pulp.on("compose", function(input)

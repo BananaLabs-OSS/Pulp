@@ -94,21 +94,33 @@ func (o *runtimeOps) shutdownCell(name string) error {
 	// 2. Shutdown the WASM module while its module context is still live.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	closedCell := rt.cell
 	if rt.cell != nil {
 		if err := rt.cell.Shutdown(shutdownCtx); err != nil {
 			o.logger.Error("control: cell shutdown failed", "cell", name, "err", err)
 		}
-		rt.cell.Close(context.Background())
+		if err := rt.cell.Close(context.Background()); err != nil {
+			rt.failed.Store(true)
+			o.mu.Lock()
+			o.stopped[name] = false
+			o.mu.Unlock()
+			return fmt.Errorf("shutdown %q: guest capability cleanup: %w", name, err)
+		}
 		rt.cell = nil
 	}
 	if rt.moduleCancel != nil {
 		rt.moduleCancel()
 	}
 
-	// 3. Call TeardownCell on each capability the cell declared —
+	// 3. Preserve legacy explicit hooks not owned by actual guest Register.
+	// Close already retired its tracked bindings; never repeat those hooks.
+	// Call TeardownCell on each remaining capability the cell declared —
 	// extensions that maintain per-cell state (routes, sockets) drop
 	// just this cell's entries.
 	for _, c := range o.allCaps {
+		if closedCell != nil && closedCell.OwnsCapabilityTeardown(c.Name, c.Provider) {
+			continue
+		}
 		if !rt.declared[c.Name] || c.TeardownCell == nil {
 			continue
 		}
@@ -276,20 +288,29 @@ func (o *runtimeOps) reloadCell(name string) error {
 	// 2. Shutdown + Close the old module (fresh ctx — rt.ctx is cancelled).
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	closedCell := rt.cell
 	if rt.cell != nil {
 		if err := rt.cell.Shutdown(shutdownCtx); err != nil {
 			o.logger.Warn("control: reload shutdown failed", "cell", name, "err", err)
 		}
-		rt.cell.Close(context.Background())
+		if err := rt.cell.Close(context.Background()); err != nil {
+			rt.failed.Store(true)
+			return fmt.Errorf("reload %q: guest capability cleanup: %w", name, err)
+		}
 		rt.cell = nil
 	}
 	if rt.moduleCancel != nil {
 		rt.moduleCancel()
 	}
 
-	// 3. Drop per-cell host state (routes, sockets, DB handles) so the fresh
+	// 3. Retain untracked legacy/native hooks, skipping actual guest bindings
+	// already owned by Close. This runs BEFORE any replacement registration.
+	// Drop per-cell host state (routes, sockets, DB handles) so the fresh
 	// Init re-registers cleanly instead of colliding with the old cell's.
 	for _, c := range o.allCaps {
+		if closedCell != nil && closedCell.OwnsCapabilityTeardown(c.Name, c.Provider) {
+			continue
+		}
 		if !rt.declared[c.Name] || c.TeardownCell == nil {
 			continue
 		}
@@ -327,6 +348,9 @@ func (o *runtimeOps) reloadCell(name string) error {
 		Interruptible:  true,
 	}
 	cell, err := host.LoadScoped(rt.ctx, spec, o.registry, limits, o.logger, rt.effectiveScope())
+	if cell != nil {
+		rt.cell = cell
+	} // Preserve retryable partial binding cleanup.
 	if err != nil {
 		rt.failed.Store(true)
 		return fmt.Errorf("reload %q: load: %w", name, err)

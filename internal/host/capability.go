@@ -66,6 +66,7 @@ func (r *Registry) bind(ctx context.Context, runtime wazero.Runtime, spec *manif
 	builder := runtime.NewHostModuleBuilder("pulp")
 
 	for _, c := range r.always {
+		cell.trackCapabilityBinding(c)
 		if err := c.Register(builder, cell); err != nil {
 			return fmt.Errorf("register always-on capability %q: %w", c.Name, err)
 		}
@@ -81,6 +82,7 @@ func (r *Registry) bind(ctx context.Context, runtime wazero.Runtime, spec *manif
 
 	for name, c := range r.gated {
 		if declared[name] {
+			cell.trackCapabilityBinding(c)
 			if err := c.Register(builder, cell); err != nil {
 				return fmt.Errorf("register capability %q: %w", name, err)
 			}
@@ -95,4 +97,30 @@ func (r *Registry) bind(ctx context.Context, runtime wazero.Runtime, spec *manif
 		return fmt.Errorf("instantiate pulp host module: %w", err)
 	}
 	return nil
+}
+
+// Track only actual Register attempts, including partial failures. Stubs and
+// logical/fused member declarations do not acquire resource ownership.
+func (p *Cell) trackCapabilityBinding(c Capability) {
+	for _, binding := range p.capabilityBindings {
+		if binding.capability.Name == c.Name && binding.capability.Provider == c.Provider {
+			return
+		}
+	}
+	p.capabilityBindings = append(p.capabilityBindings, cellCapabilityBinding{capability: c})
+}
+
+// OwnsCapabilityTeardown distinguishes Close-owned actual guest bindings from
+// legacy runtime-control teardown hooks for other resources. Metadata survives
+// a successful Close so control reload cannot retire the same binding twice.
+func (p *Cell) OwnsCapabilityTeardown(name, provider string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, binding := range p.capabilityBindings {
+		c := binding.capability
+		if c.Name == name && c.Provider == provider && c.TeardownCell != nil {
+			return true
+		}
+	}
+	return false
 }

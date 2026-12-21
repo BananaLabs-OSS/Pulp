@@ -175,6 +175,11 @@ type Capability struct {
 	// Nil = this extension never generates events (passive).
 	Poll func() (event StepEvent, ok bool)
 
+	// PollTargets optionally drains only events for the exact host-owned cell
+	// targets. Independent application runtimes sharing an extension use this
+	// to leave other applications' events queued. An empty list drains nothing.
+	PollTargets func(targets []string) (event StepEvent, ok bool)
+
 	// Finalize is called after the step loop processes an event
 	// from this extension. The id matches StepEvent.ID.
 	// Nil = no post-processing needed.

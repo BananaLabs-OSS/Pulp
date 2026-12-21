@@ -114,6 +114,23 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var selectedSurface *product.Surface
+	for index := range plan.Surfaces {
+		if plan.Surfaces[index].ID == selected {
+			selectedSurface = &plan.Surfaces[index]
+			break
+		}
+	}
+	if selectedSurface != nil && selectedSurface.Execution.Mode == "browser-local" {
+		if err := activatePackage(stage, outputRoot); err != nil {
+			return err
+		}
+		assembly.Root = outputRoot
+		assembly.PlanManifest = filepath.Join(outputRoot, "pulp.product.plan.json")
+		assembly.LaunchManifest = filepath.Join(outputRoot, "pulp.product.launch.json")
+		assembly.BrowserManifest = filepath.Join(outputRoot, "surface", selected, "pulp", "pulp.browser.json")
+		return emit(stdout, map[string]any{"assembly": assembly, "execution": "browser-local"})
+	}
 	bootstrap, err := embeddedBootstrapSource(assembly.Root, plan.ID, plan.Version)
 	if err != nil {
 		return fmt.Errorf("build embedded product: %w", err)

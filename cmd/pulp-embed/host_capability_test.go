@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"testing"
 )
 
@@ -17,7 +18,7 @@ func TestEngineHostUnavailableIsBounded(t *testing.T) {
 	})
 
 	response, diagnostic, status := dispatchEngineHost(
-		[]byte("physics.character.step.v1"), []byte{0x80})
+		context.Background(), []byte("physics.character.step.v1"), []byte{0x80})
 	if status != 4 || len(response) != 0 ||
 		!bytes.Contains(diagnostic, []byte("not installed")) {
 		t.Fatalf("dispatch = status %d, response %x, diagnostic %q",

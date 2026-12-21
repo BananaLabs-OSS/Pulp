@@ -43,19 +43,14 @@ const (
 	// guest allocators intentionally retain their high-water mark, so allowing
 	// an unbounded message lets one request permanently consume a cell.
 	DefaultMaxMessageBytes = 8 * 1024 * 1024
-
-	// reentrantCallGrace bounds how long Call waits for the cell mutex before
-	// declaring a (likely re-entrant / loopback) busy condition. Provider calls
-	// may include SQLite/WASM work and legitimately exceed a millisecond; the
-	// bounded wait prevents false loopback errors while still failing a true
-	// A->B->A cycle instead of deadlocking forever.
-	reentrantCallGrace = DefaultCallTimeout
 )
 
 // Limits are the per-cell resource bounds applied at instantiation and on
 // every WASM call. A nil *Limits (or a zero field) falls back to the
 // Default* values above.
 type Limits struct {
+	// DisableHostEnvironment gives guests an empty environment instead of the legacy curated host values.
+	DisableHostEnvironment bool
 	// MaxMemoryPages caps linear memory in 64 KiB pages. 0 => default.
 	MaxMemoryPages uint32
 	// CallTimeout bounds a single WASM entry point. 0 => default.
@@ -89,11 +84,17 @@ func (l *Limits) callTimeout() time.Duration {
 }
 
 // Cell is a single loaded WASM module with the three required Pulp exports.
+type cellCapabilityBinding struct {
+	capability Capability
+	retired    bool
+}
+
 type Cell struct {
-	name    string
-	scope   ext.Scope
-	runtime wazero.Runtime
-	module  api.Module
+	capabilityBindings []cellCapabilityBinding
+	name               string
+	scope              ext.Scope
+	runtime            wazero.Runtime
+	module             api.Module
 	// closeModule owns this cell's module lifetime. Legacy loads close their
 	// private runtime; cache-aware loads close only their module-cache lease so
 	// sibling instances can keep using the shared compilation runtime.
@@ -102,6 +103,11 @@ type Cell struct {
 	initFn     api.Function
 	stepFn     api.Function
 	shutdownFn api.Function
+	// Lazily resolved per-instance handles. ExportedFunction creates a fresh
+	// wazero call engine and stack; allocator calls must reuse their handles.
+	// Access is serialized by mu, just like the lifecycle and provider handles.
+	allocFn api.Function
+	freeFn  api.Function
 	// initErrorPtrFn/initErrorLenFn are optional failure-only diagnostics from
 	// Fiber cells. Normal guest stdout/stderr remains discarded.
 	initErrorPtrFn api.Function
@@ -144,10 +150,10 @@ type Cell struct {
 	// are not goroutine-safe, and sibling calls can enter the cell
 	// concurrently with its own step loop — the mutex prevents race
 	// conditions and re-entrant trap corruption.
-	mu sync.Mutex
+	mu cellMutex
 	// callWaiters gives synchronous provider calls priority over the idle step
 	// loop. Without it, a busy idle loop can reacquire mu indefinitely and make
-	// valid sibling work look like a re-entrant cycle after the grace period.
+	// valid sibling work wait behind unnecessary idle ticks.
 	callWaiters atomic.Int32
 
 	// callTimeout bounds a single WASM entry point (Init/Step/Call/
@@ -177,21 +183,7 @@ func (p *Cell) callContext(ctx context.Context) (context.Context, context.Cancel
 // into a synthetic loopback error causes durable work to be dropped. A true
 // A->B->A cycle is still bounded by the caller's existing call context.
 func (p *Cell) lockForCall(ctx context.Context) bool {
-	if p.mu.TryLock() {
-		return true
-	}
-	tick := time.NewTicker(200 * time.Microsecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-tick.C:
-			if p.mu.TryLock() {
-				return true
-			}
-		}
-	}
+	return p.mu.LockContext(ctx)
 }
 
 // Load reads the cell's WASM file, binds the host capabilities declared in
@@ -275,6 +267,7 @@ func LoadScoped(ctx context.Context, spec *manifest.CellSpec, registry *Registry
 	if err := scope.Validate(); err != nil {
 		return nil, fmt.Errorf("cell scope: %w", err)
 	}
+	memoryDiagnostic(logger, spec.Name, "load", 0)
 	wasmBytes, err := os.ReadFile(spec.WASMPath)
 	if err != nil {
 		return nil, fmt.Errorf("read wasm: %w", err)
@@ -297,24 +290,32 @@ func LoadScoped(ctx context.Context, spec *manifest.CellSpec, registry *Registry
 	// boot compiles + writes the cache and every boot after loads the precompiled module —
 	// turning a multi-second cold start into a near-instant one. Safe across cells/versions
 	// (content-addressed); a best-effort nicety, so a cache-dir failure just skips it.
-	if cache := sharedWazeroCache(); cache != nil {
-		rtCfg = rtCfg.WithCompilationCache(cache)
+	compilationCache := sharedWazeroCache()
+	if compilationCache != nil {
+		rtCfg = rtCfg.WithCompilationCache(compilationCache)
 	}
 	r := wazero.NewRuntimeWithConfig(ctx, rtCfg)
 	wasi_snapshot_preview1.MustInstantiate(ctx, r)
 
 	// Compile first so we can inspect exports and decide which start function
 	// to invoke (command "_start" vs reactor "_initialize").
-	compiled, err := r.CompileModule(ctx, wasmBytes)
+	compiled, err := compileWithAdmission(ctx, r, wasmBytes, compileAdmissionConfig{kind: "host-default-runtime-v1", cacheDomain: compilationCache, memoryPages: limits.maxMemoryPages(), interruptible: limits.interruptible()})
 	if err != nil {
 		r.Close(ctx)
 		return nil, fmt.Errorf("compile wasm: %w", err)
 	}
+	memoryDiagnostic(logger, spec.Name, "compiled", 0)
 
 	p := &Cell{
-		name:        spec.Name,
-		scope:       scope,
-		runtime:     r,
+		name:    spec.Name,
+		scope:   scope,
+		runtime: r,
+		// Explicit compilation is not owned by Runtime.Close when the engine
+		// belongs to a shared compilation cache. Release this handle exactly
+		// once, after closing our private runtime and its instances.
+		closeModule: func(ctx context.Context) error {
+			return errors.Join(r.Close(ctx), compiled.Close(ctx))
+		},
 		callTimeout: limits.callTimeout(),
 		log:         logger.With("cell", spec.Name),
 	}
@@ -323,8 +324,7 @@ func LoadScoped(ctx context.Context, spec *manifest.CellSpec, registry *Registry
 	// "pulp" host module exists when the cell's imports are resolved.
 	if registry != nil {
 		if err := registry.bind(ctx, r, spec, p); err != nil {
-			r.Close(ctx)
-			return nil, fmt.Errorf("bind capabilities: %w", err)
+			return failedCellLoad(p, fmt.Errorf("bind capabilities: %w", err))
 		}
 	}
 
@@ -357,16 +357,17 @@ func LoadScoped(ctx context.Context, spec *manifest.CellSpec, registry *Registry
 	// don't pass everything (cells are sandboxed, and arbitrary env
 	// leakage is a supply-chain hazard) — just the keys that the
 	// current cell ecosystem reads. Expand carefully as needed.
-	for _, key := range []string{"HTTP_PORT", "TZ", "PROJX_PROJECT_ROOT", "PROJX_ACTIVE_PROJECT", "PROJX_HOST_EXE", "PROJX_SRC_DIR", "PROJX_WASM_OUT", "PROJX_GOWORK", "PROJX_HOST_OS", "PROJX_HOST_PID", "PROJX_RELAUNCH_SPEC", "PROJX_DESKTOP_EXE", "PROJX_XVFB_DIR", "PROJX_AI_KEY", "PROJX_AI_MODEL", "PROJX_AI_BASE_URL", "PROJX_SMART_CONTEXT", "PROJX_HOST_HOME", "PROJX_ROOT", "PROJX_AGENT", "PROJX_ALLOW_HOST"} {
-		if v := os.Getenv(key); v != "" {
-			cfg = cfg.WithEnv(key, v)
+	if limits == nil || !limits.DisableHostEnvironment {
+		for _, key := range []string{"HTTP_PORT", "TZ", "PROJX_PROJECT_ROOT", "PROJX_ACTIVE_PROJECT", "PROJX_HOST_EXE", "PROJX_SRC_DIR", "PROJX_WASM_OUT", "PROJX_GOWORK", "PROJX_HOST_OS", "PROJX_HOST_PID", "PROJX_RELAUNCH_SPEC", "PROJX_DESKTOP_EXE", "PROJX_XVFB_DIR", "PROJX_AI_KEY", "PROJX_AI_MODEL", "PROJX_AI_BASE_URL", "PROJX_SMART_CONTEXT", "PROJX_HOST_HOME", "PROJX_ROOT", "PROJX_AGENT", "PROJX_ALLOW_HOST"} {
+			if v := os.Getenv(key); v != "" {
+				cfg = cfg.WithEnv(key, v)
+			}
 		}
-	}
 
-	mod, err := r.InstantiateModule(ctx, compiled, cfg)
+	}
+	mod, err := r.InstantiateModule(withGuestMemoryAllocator(ctx), compiled, guestGoGCForLimits(cfg, limits))
 	if err != nil {
-		r.Close(ctx)
-		return nil, fmt.Errorf("instantiate wasm: %w", err)
+		return failedCellLoad(p, fmt.Errorf("instantiate wasm: %w", err))
 	}
 
 	p.module = mod
@@ -399,12 +400,10 @@ func LoadScoped(ctx context.Context, spec *manifest.CellSpec, registry *Registry
 		missing = append(missing, "pulp_shutdown")
 	}
 	if len(missing) > 0 {
-		p.Close(ctx)
-		return nil, fmt.Errorf("missing required exports: %v", missing)
+		return failedCellLoad(p, fmt.Errorf("missing required exports: %v", missing))
 	}
 	if err := p.validateSnapshotABI(); err != nil {
-		p.Close(ctx)
-		return nil, err
+		return failedCellLoad(p, err)
 	}
 
 	return p, nil
@@ -420,7 +419,10 @@ func (p *Cell) Init(ctx context.Context, config []byte) error {
 		return errors.New("cell is closed or not initialized")
 	}
 
-	callCtx, cancel := p.callContext(ctx)
+	callCtx, cancel, err := p.initContext(ctx)
+	if err != nil {
+		return err
+	}
 	defer cancel()
 
 	ptr, err := p.writeBytes(callCtx, config)
@@ -429,7 +431,7 @@ func (p *Cell) Init(ctx context.Context, config []byte) error {
 	}
 	defer p.free(callCtx, ptr, uint32(len(config)))
 
-	results, err := p.initFn.Call(callCtx, uint64(ptr), uint64(len(config)))
+	results, err := p.callGuest(callCtx, p.initFn, uint64(ptr), uint64(len(config)))
 	if err != nil {
 		return fmt.Errorf("pulp_init trap: %w", err)
 	}
@@ -440,6 +442,13 @@ func (p *Cell) Init(ctx context.Context, config []byte) error {
 		return fmt.Errorf("pulp_init returned %d", code)
 	}
 	p.log.Info("init complete")
+	if os.Getenv("PULP_MEMORY_DIAGNOSTICS") == "true" {
+		var guestBytes uint32
+		if memory := p.module.Memory(); memory != nil {
+			guestBytes = memory.Size()
+		}
+		memoryDiagnostic(p.log, p.name, "initialized", guestBytes)
+	}
 	return nil
 }
 
@@ -493,7 +502,7 @@ func (p *Cell) Step(ctx context.Context, env abi.StepEnvelope) (outputHandle int
 		}
 	}
 
-	results, err := p.stepFn.Call(callCtx, uint64(ptr), uint64(len(input)))
+	results, err := p.callGuest(callCtx, p.stepFn, uint64(ptr), uint64(len(input)))
 	if err != nil {
 		return 0, fmt.Errorf("pulp_step trap: %w", err)
 	}
@@ -508,9 +517,9 @@ func (p *Cell) Step(ctx context.Context, env abi.StepEnvelope) (outputHandle int
 // B and B calls back into A (A->B->A), or a cell targets itself, the
 // re-entry lands here while the same goroutine already holds A's mutex. A
 // plain Lock() would hang the host forever; instead Call acquires via
-// lockForCall and returns ErrReentrantCall when the mutex stays held past
-// reentrantCallGrace. Synchronous sibling-call cycles are therefore
-// forbidden at runtime and surface as a clear error.
+// lockForCall. Waiting uses the caller's context only; a canceled/deadline
+// context returns ErrReentrantCall for compatibility. Callers must supply a
+// bounded context to bound synchronous sibling-call cycles.
 //
 // The cell receives (funcName, args) and writes a msgpack-encoded
 // response via pulp_alloc. Returns the raw response bytes (copied out
@@ -524,12 +533,9 @@ func (p *Cell) HasProvider() bool {
 	return p.onCallFn != nil
 }
 
-// ErrReentrantCall is returned by Call when the target cell is already
-// executing WASM and does not release its mutex within reentrantCallGrace.
-// This is the A->B->A (or self-targeted) sibling loopback: the calling
-// goroutine is already inside this cell's step/call holding p.mu, so a
-// blocking Lock would deadlock permanently. We fail fast with this error so
-// the cell author sees a clear "cycle" signal instead of a hung host.
+// ErrReentrantCall is the compatibility error for a provider call whose caller
+// context expires while waiting for the cell. The lock cannot distinguish a
+// true sibling cycle from ordinary contention; it adds no synthetic timeout.
 var ErrReentrantCall = errors.New("re-entrant / loopback sibling call rejected (cell already executing)")
 
 var ErrMessageTooLarge = fmt.Errorf("cell message exceeds %d-byte limit", DefaultMaxMessageBytes)
@@ -537,12 +543,8 @@ var ErrMessageTooLarge = fmt.Errorf("cell message exceeds %d-byte limit", Defaul
 func (p *Cell) Call(ctx context.Context, funcName string, args []byte) ([]byte, error) {
 	p.callWaiters.Add(1)
 	defer p.callWaiters.Add(-1)
-	// Do NOT block indefinitely on p.mu: a sibling call cycle (A->B->A) or
-	// a self-targeted call re-enters this method on the same goroutine that
-	// already holds p.mu, which a plain Lock() would deadlock on forever.
-	// TryLock with a short grace window distinguishes brief legitimate
-	// contention (another cell's step, released in microseconds) from a
-	// true loopback (never released) and fails fast on the latter.
+	// FIFO waiting is cancellable by the caller's context. Derive the existing
+	// guest execution timeout only after acquiring the cell, as before.
 	if !p.lockForCall(ctx) {
 		return nil, ErrReentrantCall
 	}
@@ -581,7 +583,7 @@ func (p *Cell) Call(ctx context.Context, funcName string, args []byte) ([]byte, 
 	}
 	defer p.free(callCtx, outPtr, 8)
 
-	results, err := p.onCallFn.Call(callCtx,
+	results, err := p.callGuest(callCtx, p.onCallFn,
 		uint64(namePtr), uint64(len(nameBytes)),
 		uint64(argsPtr), uint64(len(args)),
 		uint64(outPtr), uint64(outPtr+4),
@@ -704,7 +706,7 @@ func (p *Cell) CallTyped(ctx context.Context, funcName string, args []byte,
 	}
 	defer p.free(callCtx, outPtr, 8)
 
-	results, err := p.onCallFn.Call(callCtx,
+	results, err := p.callGuest(callCtx, p.onCallFn,
 		uint64(namePtr), uint64(len(nameBytes)),
 		uint64(argsPtr), uint64(len(args)),
 		uint64(outPtr), uint64(outPtr+4),
@@ -736,7 +738,7 @@ func (p *Cell) CallTyped(ctx context.Context, funcName string, args []byte,
 		liftErr = lift(p.module.Memory(), respPtr, respLen)
 	}
 	if respPtr != 0 {
-		if _, perr := p.postReturnFn.Call(callCtx, uint64(respPtr), uint64(respLen)); perr != nil {
+		if _, perr := p.callGuest(callCtx, p.postReturnFn, uint64(respPtr), uint64(respLen)); perr != nil {
 			liftErr = errors.Join(liftErr, fmt.Errorf("pulp_post_return trap: %w", perr))
 		}
 	}
@@ -758,7 +760,7 @@ func (p *Cell) Shutdown(ctx context.Context) error {
 	callCtx, cancel := p.callContext(ctx)
 	defer cancel()
 
-	results, err := p.shutdownFn.Call(callCtx)
+	results, err := p.callGuest(callCtx, p.shutdownFn)
 	if err != nil {
 		return fmt.Errorf("pulp_shutdown trap: %w", err)
 	}
@@ -794,7 +796,7 @@ func (p *Cell) probeUint64(ctx context.Context, name string) (uint64, bool) {
 	if fn == nil {
 		return 0, false
 	}
-	results, err := fn.Call(ctx)
+	results, err := p.callGuest(ctx, fn)
 	if err != nil || len(results) == 0 {
 		return 0, false
 	}
@@ -808,28 +810,54 @@ func (p *Cell) probeUint64(ctx context.Context, name string) (uint64, bool) {
 func (p *Cell) Close(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	if p.runtime == nil {
-		return nil
+	if p.runtime != nil {
+		closer := p.closeModule
+		if closer == nil {
+			closer = p.runtime.Close
+		}
+		// Never retire native imports while their guest module remains live.
+		if err := closer(ctx); err != nil {
+			return err
+		}
+		p.runtime = nil
+		p.module = nil
+		p.closeModule = nil
+		p.initFn = nil
+		p.stepFn = nil
+		p.shutdownFn = nil
+		p.allocFn = nil
+		p.freeFn = nil
+		p.initErrorPtrFn = nil
+		p.initErrorLenFn = nil
+		p.callErrorPtrFn = nil
+		p.callErrorLenFn = nil
+		p.snapshotFn = nil
+		p.restoreFn = nil
+		p.snapshotErrorPtrFn = nil
+		p.snapshotErrorLenFn = nil
+		p.restoreErrorPtrFn = nil
+		p.restoreErrorLenFn = nil
+		p.onCallFn = nil
+		p.postReturnFn = nil
 	}
-	closer := p.closeModule
-	if closer == nil {
-		closer = p.runtime.Close
+	var failures []error
+	for i := len(p.capabilityBindings) - 1; i >= 0; i-- {
+		binding := &p.capabilityBindings[i]
+		if binding.retired {
+			continue
+		}
+		c := binding.capability
+		// TeardownScope may own an ENTIRE application (HTTP/SQLite); it is not
+		// a cell cleanup fallback. Only this exact routing-ID hook is admissible.
+		if c.TeardownCell != nil {
+			if err := c.TeardownCell(ctx, ext.CellIDOf(p)); err != nil {
+				failures = append(failures, fmt.Errorf("teardown bound capability %s: %w", c.Name, err))
+				continue
+			}
+		}
+		binding.retired = true
 	}
-	err := closer(ctx)
-	p.runtime = nil
-	p.module = nil
-	p.closeModule = nil
-	p.initFn = nil
-	p.stepFn = nil
-	p.shutdownFn = nil
-	p.initErrorPtrFn = nil
-	p.initErrorLenFn = nil
-	p.callErrorPtrFn = nil
-	p.callErrorLenFn = nil
-	p.onCallFn = nil
-	p.postReturnFn = nil
-	return err
+	return errors.Join(failures...)
 }
 
 // initDiagnostic reads Fiber's optional, bounded failure-only init message.
@@ -847,11 +875,11 @@ func (p *Cell) diagnostic(ctx context.Context, ptrFn, lenFn api.Function) string
 	if ptrFn == nil || lenFn == nil || p.module == nil {
 		return ""
 	}
-	ptrResult, err := ptrFn.Call(ctx)
+	ptrResult, err := p.callGuest(ctx, ptrFn)
 	if err != nil || len(ptrResult) == 0 {
 		return ""
 	}
-	lenResult, err := lenFn.Call(ctx)
+	lenResult, err := p.callGuest(ctx, lenFn)
 	if err != nil || len(lenResult) == 0 {
 		return ""
 	}
@@ -873,11 +901,14 @@ func (p *Cell) writeBytes(ctx context.Context, data []byte) (uint32, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
-	malloc := p.module.ExportedFunction("pulp_alloc")
+	if p.allocFn == nil && p.module != nil {
+		p.allocFn = p.module.ExportedFunction("pulp_alloc")
+	}
+	malloc := p.allocFn
 	if malloc == nil {
 		return 0, errors.New("cell does not export pulp_alloc")
 	}
-	results, err := malloc.Call(ctx, uint64(len(data)))
+	results, err := p.callGuest(ctx, malloc, uint64(len(data)))
 	if err != nil {
 		return 0, fmt.Errorf("pulp_alloc trap: %w", err)
 	}
@@ -897,11 +928,14 @@ func (p *Cell) alloc(ctx context.Context, size uint32) (uint32, error) {
 	if size == 0 {
 		return 0, nil
 	}
-	malloc := p.module.ExportedFunction("pulp_alloc")
+	if p.allocFn == nil && p.module != nil {
+		p.allocFn = p.module.ExportedFunction("pulp_alloc")
+	}
+	malloc := p.allocFn
 	if malloc == nil {
 		return 0, errors.New("cell does not export pulp_alloc")
 	}
-	results, err := malloc.Call(ctx, uint64(size))
+	results, err := p.callGuest(ctx, malloc, uint64(size))
 	if err != nil {
 		return 0, fmt.Errorf("pulp_alloc trap: %w", err)
 	}
@@ -917,9 +951,40 @@ func (p *Cell) free(ctx context.Context, ptr, size uint32) {
 	if ptr == 0 {
 		return
 	}
-	free := p.module.ExportedFunction("pulp_free")
+	if p.freeFn == nil && p.module != nil {
+		p.freeFn = p.module.ExportedFunction("pulp_free")
+	}
+	free := p.freeFn
 	if free == nil {
 		return
 	}
-	_, _ = free.Call(ctx, uint64(ptr), uint64(size))
+	_, _ = p.callGuest(ctx, free, uint64(ptr), uint64(size))
+}
+
+// callGuest is called under the cell mutex. Cancellation and guest exits may
+// close wazero's module without clearing Cell's cached function handles. Never
+// re-enter those handles: a closed module's mapped memory is already released.
+func (p *Cell) callGuest(ctx context.Context, fn api.Function, args ...uint64) ([]uint64, error) {
+	if p.module == nil || p.module.IsClosed() {
+		return nil, errors.New("cell module is closed")
+	}
+	return fn.Call(ctx, args...)
+}
+
+func guestGoGCForLimits(cfg wazero.ModuleConfig, limits *Limits) wazero.ModuleConfig {
+	if limits != nil && limits.DisableHostEnvironment {
+		return cfg
+	}
+	return withGuestGoGC(cfg)
+}
+
+// Failed loaders normally return nil; an unresolved cleanup returns the exact
+// partial Cell alongside its error so the owning host can retry Close.
+func failedCellLoad(p *Cell, cause error) (*Cell, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.Close(ctx); err != nil {
+		return p, errors.Join(cause, err)
+	}
+	return nil, cause
 }

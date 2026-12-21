@@ -6,13 +6,16 @@ import "github.com/vmihailenco/msgpack/v5"
 // when an HTTP request arrives on a route it registered with http_register.
 // ID is allocated by the host and must be echoed back in HTTPResponse.
 type HTTPRequest struct {
-	ID      uint64            `msgpack:"id"`
-	Method  string            `msgpack:"method"`
-	Path    string            `msgpack:"path"`
-	Params  map[string]string `msgpack:"params"`
-	Query   map[string]string `msgpack:"query"`
-	Headers map[string]string `msgpack:"headers"`
-	Body    []byte            `msgpack:"body"`
+	ID     uint64            `msgpack:"id"`
+	Method string            `msgpack:"method"`
+	Path   string            `msgpack:"path"`
+	Params map[string]string `msgpack:"params"`
+	Query  map[string]string `msgpack:"query"`
+	// RawQuery preserves duplicates and malformed encoding for guest validation.
+	// Nil identifies legacy hosts which only supply the lossy Query map.
+	RawQuery *string           `msgpack:"raw_query,omitempty"`
+	Headers  map[string]string `msgpack:"headers"`
+	Body     []byte            `msgpack:"body"`
 	// RemoteAddr is the peer address as observed by the host (typically
 	// the TCP source — "host:port" on IPv4, "[host]:port" on IPv6). The
 	// host populates this from the incoming net.Conn so cells can do
@@ -47,18 +50,17 @@ type HTTPResponse struct {
 // by the fetcher via context.WithTimeout on http.Client.Do. Matches the
 // Go time.Duration wire shape on the cell side (int64 nanoseconds).
 type HTTPFetchRequest struct {
-	Method  string            `msgpack:"method"`
-	URL     string            `msgpack:"url"`
-	Headers map[string]string `msgpack:"headers"`
-	Body    []byte            `msgpack:"body"`
-	Timeout int64             `msgpack:"timeout,omitempty"`
+	NoRedirect bool              `msgpack:"no_redirect,omitempty"`
+	Method     string            `msgpack:"method"`
+	URL        string            `msgpack:"url"`
+	Headers    map[string]string `msgpack:"headers"`
+	Body       []byte            `msgpack:"body"`
+	Timeout    int64             `msgpack:"timeout,omitempty"`
 }
 
 // DecodeHTTPFetchRequest parses MessagePack bytes produced by the cell.
 func DecodeHTTPFetchRequest(data []byte) (HTTPFetchRequest, error) {
-	var r HTTPFetchRequest
-	err := msgpack.Unmarshal(data, &r)
-	return r, err
+	return decodeHTTPFetchRequestFields(data)
 }
 
 // EncodeHTTPResponse marshals resp to MessagePack for delivery to the

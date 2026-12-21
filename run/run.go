@@ -27,6 +27,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -51,11 +52,17 @@ const eventChanSize = 64
 // factories must apply the namespace-bearing scope themselves; these options
 // intentionally carry no process-global mutable application state.
 type HostRuntimeOptions struct {
-	StorageRoot       string
-	StorageNamespaces map[string]string
-	HTTPPort          string
-	Logger            *slog.Logger
-	PlacementGrants   ext.PlacementGrantResolver
+	// ApplicationStorageRoots explicitly preserves an existing scoped store when promoting a direct app to a host.
+	ApplicationStorageRoots map[ApplicationIdentity]string
+	// Lifecycle is local to this host; nil retains CLI observer compatibility.
+	Lifecycle              ApplicationLifecycleObserver
+	DisableHostEnvironment bool
+	Endpoints              *EndpointRegistry
+	StorageRoot            string
+	StorageNamespaces      map[string]string
+	HTTPPort               string
+	Logger                 *slog.Logger
+	PlacementGrants        ext.PlacementGrantResolver
 	// Fusion is deployment-owned and optional. A configured preparer turns
 	// eligible logical groups into verified physical execution units before
 	// any cell starts; nil preserves isolated/manual execution units.
@@ -67,6 +74,10 @@ type HostRuntimeOptions struct {
 // NewDirectApplicationRuntime never reads or mutates the process-global
 // observer registration used by the CLI/deployment binary.
 type DirectApplicationOptions struct {
+	DisableHostEnvironment bool
+	// Endpoints selects scoped listener allocation instead of a process-global
+	// default listener. Nil preserves the legacy direct-runtime behavior.
+	Endpoints         *EndpointRegistry
 	StorageRoot       string
 	StorageNamespaces map[string]string
 	HTTPPort          string
@@ -205,12 +216,14 @@ func (r *directApplicationRuntime) Start(ctx context.Context) error {
 		return ErrMultiHostStopped
 	}
 	hosted, err := startDirectApplicationWithLifecycle(ctx, r.app, HostRuntimeOptions{
-		StorageRoot:       r.options.StorageRoot,
-		StorageNamespaces: r.options.StorageNamespaces,
-		HTTPPort:          r.options.HTTPPort,
-		Logger:            r.options.Logger,
-		PlacementGrants:   r.options.PlacementGrants,
-		Fusion:            r.options.Fusion,
+		DisableHostEnvironment: r.options.DisableHostEnvironment,
+		Endpoints:              r.options.Endpoints,
+		StorageRoot:            r.options.StorageRoot,
+		StorageNamespaces:      r.options.StorageNamespaces,
+		HTTPPort:               r.options.HTTPPort,
+		Logger:                 r.options.Logger,
+		PlacementGrants:        r.options.PlacementGrants,
+		Fusion:                 r.options.Fusion,
 	}, r.options.Lifecycle, directInstanceID(r.options.InstanceID))
 	if err != nil {
 		return err
@@ -244,7 +257,8 @@ func startDirectApplicationWithLifecycle(ctx context.Context, app *manifest.Appl
 		ManifestPath: app.ManifestPath,
 	}, ScopedApplicationRuntimeFactoryConfig{
 		Registry:          host.NewRegistry(),
-		Limits:            &host.Limits{Interruptible: true},
+		Endpoints:         options.Endpoints,
+		Limits:            &host.Limits{Interruptible: true, DisableHostEnvironment: options.DisableHostEnvironment},
 		Logger:            options.Logger,
 		StorageRoot:       options.StorageRoot,
 		StorageNamespaces: options.StorageNamespaces,
@@ -277,6 +291,16 @@ func (h *directApplicationHost) startPollsters(logger *slog.Logger) {
 	for _, capability := range h.runtime.allCaps {
 		if capability.Poll == nil || !h.runtime.declaredUnion[capability.Name] {
 			continue
+		}
+		if capability.PollTargets != nil {
+			var targets []string
+			for target, cell := range h.runtime.eventTargets {
+				if cell.declared[capability.Name] {
+					targets = append(targets, target)
+				}
+			}
+			poll := capability.PollTargets
+			capability.Poll = func() (ext.StepEvent, bool) { return poll(targets) }
 		}
 		h.pollWG.Add(1)
 		go func(capability ext.Capability) {
@@ -368,7 +392,14 @@ func startHostedApplications(ctx context.Context, hostPath string, options HostR
 	}
 	moduleRuntime := host.NewRuntimeWithPersistentCompilationCache(ctx, wazero.NewRuntimeConfig())
 	moduleCache := host.NewModuleCache()
-	endpoints := NewEndpointRegistry()
+	endpoints := options.Endpoints
+	if endpoints == nil {
+		endpoints = NewEndpointRegistry()
+	}
+	lifecycle := options.Lifecycle
+	if lifecycle == nil {
+		lifecycle = registeredApplicationLifecycleObserver()
+	}
 	crossApplications := newCrossApplicationRegistry()
 	cacheScope, err := moduleCache.NewScope(moduleRuntime, host.ModuleRuntimeConfig{
 		Fingerprint: "pulp-host-cli/v1",
@@ -384,15 +415,17 @@ func startHostedApplications(ctx context.Context, hostPath string, options HostR
 	}
 	factory, err := NewScopedApplicationRuntimeFactory(ScopedApplicationRuntimeFactoryConfig{
 		Registry:                         host.NewRegistry(),
-		Limits:                           &host.Limits{Interruptible: true},
+		Limits:                           &host.Limits{Interruptible: true, DisableHostEnvironment: options.DisableHostEnvironment},
 		Logger:                           options.Logger,
 		ModuleCacheScope:                 cacheScope,
 		StorageRoot:                      options.StorageRoot,
+		ApplicationStorageRoots:          options.ApplicationStorageRoots,
+		StorageNamespaces:                options.StorageNamespaces,
 		HTTPPort:                         options.HTTPPort,
 		PlacementGrants:                  options.PlacementGrants,
 		Endpoints:                        endpoints,
 		RequireScopedCapabilityLifecycle: applicationInstances > 1,
-		Lifecycle:                        registeredApplicationLifecycleObserver(),
+		Lifecycle:                        lifecycle,
 		CrossApplications:                crossApplications,
 		StepActivation:                   crossApplications.activation,
 		Fusion:                           options.Fusion,
@@ -416,7 +449,9 @@ func startHostedApplications(ctx context.Context, hostPath string, options HostR
 		_ = hosted.Shutdown(context.Background())
 		return nil, err
 	}
-	if len(hostManifest.Routes) == 0 {
+	// Background applications may declare host readiness without exposing any
+	// application routes. Only a host declaring neither is fully headless.
+	if len(hostManifest.Routes) == 0 && hostManifest.HealthPath == "" {
 		return hosted, nil
 	}
 	addr, err := hostGatewayAddress(options.HTTPPort)
@@ -506,12 +541,12 @@ func (h *hostedApplicationHost) startPollsters(logger *slog.Logger) error {
 func hostGatewayAddress(requested string) (string, error) {
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
-		return "", errors.New("-host with routes requires -http-port for the host gateway")
+		return "", errors.New("-host with routes or health_path requires -http-port for the host gateway")
 	}
 	if strings.Contains(requested, ":") {
 		return requested, nil
 	}
-	return ":" + requested, nil
+	return net.JoinHostPort(strings.TrimSpace(os.Getenv("HTTP_HOST")), requested), nil
 }
 
 func startHostedApplicationsWithFactory(ctx context.Context, hostPath string, loader HostManifestLoader, factory ApplicationRuntimeFactory) (*MultiHostSupervisor, error) {
@@ -940,6 +975,7 @@ func MainWithOptions(options MainOptions) {
 				Interruptible:  true,
 			}
 			cell, err := host.LoadScoped(rt.ctx, spec, registry, limits, logger, rt.effectiveScope())
+			rt.cell = cell // Preserve unresolved partial-load cleanup ownership.
 			if err != nil {
 				logger.Error("load failed", "cell", spec.Name, "err", err)
 				rt.failed.Store(true)
@@ -1247,22 +1283,30 @@ func deliver(rt *cellRuntime, r routedEvent, c ext.Capability, logger *slog.Logg
 // rebuild itself fails (the supervisor then backs off). The host stays up
 // throughout — only the one cell is reborn, so the cockpit self-heals.
 func reinstantiateCell(rt *cellRuntime, logger *slog.Logger) bool {
+	// Retire the OLD actual binding before registering a replacement with the
+	// same scope. Closing it after new Init would retire the replacement's state.
+	if rt.cell != nil {
+		if err := rt.cell.Close(context.Background()); err != nil {
+			logger.Error("re-instantiate: old cleanup failed", "cell", rt.spec.Name, "err", err)
+			return false
+		}
+	}
 	newCell, err := host.LoadScoped(rt.ctx, rt.spec, rt.registry, rt.limits, logger, rt.effectiveScope())
 	if err != nil {
+		if newCell != nil {
+			rt.cell = newCell
+		}
 		logger.Error("re-instantiate: load failed", "cell", rt.spec.Name, "err", err)
 		return false
 	}
 	if err := newCell.Init(rt.ctx, rt.configBytes); err != nil {
 		logger.Error("re-instantiate: init failed", "cell", rt.spec.Name, "err", err)
-		newCell.Close(context.Background())
+		rt.cell = newCell
+		_ = newCell.Close(context.Background())
 		return false
 	}
-	old := rt.cell
 	rt.cell = newCell
 	rt.eventTarget = ext.CellIDOf(newCell)
-	if old != nil {
-		old.Close(context.Background())
-	}
 	return true
 }
 
@@ -1277,17 +1321,25 @@ func stepLoop(rt *cellRuntime, capByName map[string]ext.Capability, logger *slog
 		// without exhausting every long-lived cell in a few days.
 		idleRampAge = time.Second
 	)
-	// Event-only cells wake immediately through rt.events. The inbound cell owns
-	// autonomous application scheduling and retains its one-second tick cadence.
+	// Event-only cells wake immediately through rt.events. Inbound servers and
+	// persistent outbound transports own autonomous scheduling: both need idle
+	// ticks for deadlines, keepalives and signed presence renewal.
+	// Headless controllers explicitly opt into that cadence via idle_ticks.
 	// A synthetic idle call is not a liveness probe: it mutates guest execution
 	// state and can collide with legitimate cross-cell work.
 	idleMax := time.Second
-	isInbound := rt.declared["transport.http.inbound"]
+	if rt.spec.IdleTickIntervalMS != 0 {
+		idleMax = time.Duration(rt.spec.IdleTickIntervalMS) * time.Millisecond
+	}
+	isAutonomous := rt.declared["transport.http.inbound"] || rt.declared["transport.ws.outbound"] || rt.spec.IdleTicks
 	idleSleep := idleMin
 	idleSince := time.Time{}
 	idleTimer := time.NewTimer(idleMin)
 	if !idleTimer.Stop() {
-		<-idleTimer.C
+		select {
+		case <-idleTimer.C:
+		default:
+		}
 	}
 	defer idleTimer.Stop()
 
@@ -1323,36 +1375,42 @@ func stepLoop(rt *cellRuntime, capByName map[string]ext.Capability, logger *slog
 			logger.Warn("cell RE-INSTANTIATED after trap", "cell", rt.spec.Name, "call_number", callN, "restart_count", restarts)
 		}
 	}
+	dispatchEvent := func(re routedEvent) {
+		stepEv, err := abi.EncodeStepEvent(re.ev.Kind, re.ev.Payload)
+		if err != nil {
+			logger.Error("encode step event", "cell", rt.spec.Name, "kind", re.ev.Kind, "err", err)
+			for _, c := range re.caps {
+				safe.CallFinalize(c, re.ev.ID, logger)
+			}
+			return
+		}
+		n := rt.callNumber.Load()
+		env := abi.StepEnvelope{CallNumber: n, WallTime: uint64(time.Now().UnixNano()), Payload: stepEv}
+		rt.execution.RLock()
+		_, stepErr := rt.cell.Step(rt.ctx, env)
+		rt.execution.RUnlock()
+		if stepErr != nil {
+			logger.Error("step failed", "cell", rt.spec.Name, "call_number", n, "err", stepErr)
+			superviseTrap(n)
+		}
+		for _, c := range re.caps {
+			safe.CallFinalize(c, re.ev.ID, logger)
+		}
+		if n%10000 == 0 {
+			logger.Info("step heartbeat", "cell", rt.spec.Name, "call_number", n)
+		}
+		rt.callNumber.Add(1)
+	}
 
 	for {
-		// Event-only cells are driven exclusively by declared extension events.
+		// Non-autonomous event-only cells are driven exclusively by declared extension events.
 		// Blocking here preserves immediate delivery without inventing guest work.
-		if !isInbound {
+		if !isAutonomous {
 			select {
 			case <-rt.stepCtx.Done():
 				return
 			case re := <-rt.events:
-				stepEv, err := abi.EncodeStepEvent(re.ev.Kind, re.ev.Payload)
-				if err != nil {
-					logger.Error("encode step event", "cell", rt.spec.Name, "kind", re.ev.Kind, "err", err)
-					for _, c := range re.caps {
-						safe.CallFinalize(c, re.ev.ID, logger)
-					}
-					continue
-				}
-				n := rt.callNumber.Load()
-				env := abi.StepEnvelope{CallNumber: n, WallTime: uint64(time.Now().UnixNano()), Payload: stepEv}
-				rt.execution.RLock()
-				_, stepErr := rt.cell.Step(rt.ctx, env)
-				rt.execution.RUnlock()
-				if stepErr != nil {
-					logger.Error("step failed", "cell", rt.spec.Name, "call_number", n, "err", stepErr)
-					superviseTrap(n)
-				}
-				for _, c := range re.caps {
-					safe.CallFinalize(c, re.ev.ID, logger)
-				}
-				rt.callNumber.Add(1)
+				dispatchEvent(re)
 			}
 			continue
 		}
@@ -1365,42 +1423,7 @@ func stepLoop(rt *cellRuntime, capByName map[string]ext.Capability, logger *slog
 			// starts back at the snappy 200µs floor.
 			idleSleep = idleMin
 			idleSince = time.Time{}
-			stepEv, err := abi.EncodeStepEvent(re.ev.Kind, re.ev.Payload)
-			if err != nil {
-				logger.Error("encode step event",
-					"cell", rt.spec.Name, "kind", re.ev.Kind, "err", err)
-				for _, c := range re.caps {
-					safe.CallFinalize(c, re.ev.ID, logger)
-				}
-				continue
-			}
-			n := rt.callNumber.Load()
-			env := abi.StepEnvelope{
-				CallNumber: n,
-				WallTime:   uint64(time.Now().UnixNano()),
-				Payload:    stepEv,
-			}
-			// Use the module context for the WASM call. Wazero closes a module
-			// when a call context is cancelled, so stepCtx is only a loop-wakeup
-			// signal and must never be passed into guest code.
-			rt.execution.RLock()
-			_, stepErr := rt.cell.Step(rt.ctx, env)
-			rt.execution.RUnlock()
-			if err := stepErr; err != nil {
-				logger.Error("step failed",
-					"cell", rt.spec.Name,
-					"call_number", n,
-					"err", err)
-				superviseTrap(n)
-			}
-			for _, c := range re.caps {
-				safe.CallFinalize(c, re.ev.ID, logger)
-			}
-			if n%10000 == 0 {
-				logger.Info("step heartbeat",
-					"cell", rt.spec.Name, "call_number", n)
-			}
-			rt.callNumber.Add(1)
+			dispatchEvent(re)
 		default:
 			// No event pending — submit an empty step envelope so the
 			// cell still advances wall-time and can run its own idle
@@ -1447,28 +1470,29 @@ func stepLoop(rt *cellRuntime, capByName map[string]ext.Capability, logger *slog
 			select {
 			case <-rt.stepCtx.Done():
 				if !idleTimer.Stop() {
-					<-idleTimer.C
+					select {
+					case <-idleTimer.C:
+					default:
+					}
 				}
 				return
 			case re := <-rt.events:
 				if !idleTimer.Stop() {
-					<-idleTimer.C
-				}
-				// Push the event back so the outer loop picks it up
-				// uniformly. The cell's events channel is buffered, so
-				// this send will only block if the channel filled
-				// between the recv and the resend — in which case the
-				// outer broadcast already handled drop semantics, so
-				// we drop here too and Finalize.
-				select {
-				case rt.events <- re:
-				default:
-					for _, c := range re.caps {
-						safe.CallFinalize(c, re.ev.ID, logger)
+					// A timer can expire concurrently with the event becoming
+					// ready. Never block waiting for a tick that the runtime may
+					// already have consumed; doing so strands this real event and
+					// every event queued behind it.
+					select {
+					case <-idleTimer.C:
+					default:
 					}
 				}
 				idleSleep = idleMin
 				idleSince = time.Time{}
+				// This is the oldest queued event. Dispatch it directly:
+				// putting it back at the tail can reorder connection
+				// lifecycle events (for example, frame before open).
+				dispatchEvent(re)
 			case <-idleTimer.C:
 				// Tick — keep idling.
 			}

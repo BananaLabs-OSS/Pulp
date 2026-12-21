@@ -72,6 +72,8 @@ import (
 
 // CellHarnessConfig describes the cell to build, load, and drive.
 type CellHarnessConfig struct {
+	// ApplicationStorageRoot allows explicit sequential composed-host restart tests. Empty retains a fresh t.TempDir.
+	ApplicationStorageRoot string
 	// SourceDir is the directory containing the cell's main package
 	// (the one with pulp.cell.toml + main.go). Built with GOOS=wasip1.
 	SourceDir string
@@ -158,7 +160,8 @@ func BuildCell(t *testing.T, sourceDir string) string {
 	// canonical build in cmd/pulp/http_integration_test.go (buildEchoWASM).
 	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", out, ".")
 	cmd.Dir = abs
-	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
+	cmd.Env = cmd.Environ()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -201,6 +204,8 @@ func StartCellHTTP(t *testing.T, cfg CellHarnessConfig) *CellHarness {
 	// runs host tests with -parallel, gate them behind a mutex — ext-http's
 	// `server` is a package global.)
 	port := freePort(t)
+	t.Setenv("HTTP_HOST", "127.0.0.1")
+	t.Setenv("PULP_HTTP_AUTH", "")
 	t.Setenv("HTTP_PORT", fmt.Sprintf("%d", port))
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

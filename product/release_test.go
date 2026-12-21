@@ -54,6 +54,40 @@ func TestActivationRejectsTamperedInstalledRelease(t *testing.T) {
 	}
 }
 
+func TestBrowserLocalReleaseInstallVerifiesCell(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	write := func(relative, body string) {
+		path := filepath.Join(source, relative)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wasm := []byte("browser cell")
+	wasmDigest := fmt.Sprintf("%x", sha256.Sum256(wasm))
+	write("public/index.html", "browser")
+	write("engine/cell.wasm", string(wasm))
+	write("engine/cell.toml", fmt.Sprintf("name = \"timer\"\nversion = \"1\"\nwasm = \"cell.wasm\"\nwasm_sha256 = %q\n", wasmDigest))
+	write("pulp.product.json", `{"schema":"pulp.product/v1","id":"test.browser","name":"Browser","version":"1","applications":[],"entrypoint":{"surface":"web"},"host":{},"capabilities":{},"surfaces":[{"id":"web","kind":"web","root":"public","execution":{"mode":"browser-local","cells":[{"id":"timer","manifest":"engine/cell.toml"}]}}]}`)
+	assembly := filepath.Join(root, "assembly")
+	if _, err := AssembleFrozen(filepath.Join(source, "pulp.product.json"), assembly, "web"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallRelease(assembly, filepath.Join(root, "store")); err != nil {
+		t.Fatal(err)
+	}
+	cellPath := filepath.Join(assembly, "surface/web/pulp/cells/timer.wasm")
+	if err := os.WriteFile(cellPath, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallRelease(assembly, filepath.Join(root, "bad-store")); err == nil {
+		t.Fatal("tampered browser cell installed")
+	}
+}
+
 func makeFrozenReleaseFixture(t *testing.T, root, value string) string {
 	t.Helper()
 	source := filepath.Join(root, "source-"+value)

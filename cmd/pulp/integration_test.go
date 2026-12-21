@@ -142,8 +142,8 @@ func buildHeartbeatWASM(t *testing.T, out string) error {
 	dir := filepath.Dir(out)
 	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", "heartbeat.wasm", ".")
 	cmd.Dir = dir
-	cmd.Env = append(append([]string{}, envExcept("GOOS", "GOARCH")...),
-		"GOOS=wasip1", "GOARCH=wasm")
+	cmd.Env = append(append([]string{}, envExcept("GOOS", "GOARCH", "CGO_ENABLED")...),
+		"GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return &buildErr{output: string(output), err: err}
 	}

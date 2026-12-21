@@ -27,12 +27,8 @@ type ReleaseState struct {
 // release directories are immutable: identical content is idempotent and any
 // mismatch is rejected.
 func InstallRelease(assemblyRoot, storeRoot string) (string, error) {
-	launch, err := loadFrozenLaunch(assemblyRoot)
-	if err != nil {
+	if err := validateFrozenProduct(assemblyRoot); err != nil {
 		return "", err
-	}
-	if _, err := manifest.LoadHost(filepath.Join(assemblyRoot, launch.Host)); err != nil {
-		return "", fmt.Errorf("verify frozen host: %w", err)
 	}
 	digest, files, err := treeDigest(assemblyRoot)
 	if err != nil {
@@ -78,12 +74,8 @@ func ActivateRelease(storeRoot, digest string) (ReleaseState, error) {
 	if actual != digest {
 		return ReleaseState{}, errors.New("release content does not match its immutable digest")
 	}
-	launch, err := loadFrozenLaunch(release)
-	if err != nil {
+	if err := validateFrozenProduct(release); err != nil {
 		return ReleaseState{}, err
-	}
-	if _, err := manifest.LoadHost(filepath.Join(release, launch.Host)); err != nil {
-		return ReleaseState{}, fmt.Errorf("verify release before activation: %w", err)
 	}
 	state, err := LoadReleaseState(storeRoot)
 	if err != nil {
@@ -143,11 +135,72 @@ func loadFrozenLaunch(root string) (LaunchContract, error) {
 	if err := json.Unmarshal(body, &launch); err != nil {
 		return LaunchContract{}, errors.New("invalid frozen launch contract")
 	}
-	cleanHost := filepath.Clean(filepath.FromSlash(launch.Host))
-	if launch.Schema != LaunchSchemaV1 || launch.Mode != "frozen" || launch.Host == "" || filepath.IsAbs(launch.Host) || cleanHost == ".." || strings.HasPrefix(cleanHost, ".."+string(filepath.Separator)) {
+	if launch.Execution == "" {
+		launch.Execution = "host"
+	}
+	if launch.Schema != LaunchSchemaV1 || launch.Mode != "frozen" || (launch.Execution != "host" && launch.Execution != "browser-local") {
 		return LaunchContract{}, errors.New("invalid frozen launch contract")
 	}
+	if launch.Execution == "host" && !safeRelativePath(launch.Host) {
+		return LaunchContract{}, errors.New("invalid frozen launch contract")
+	}
+	if launch.Execution == "browser-local" && (!safeRelativePath(launch.BrowserManifest) || launch.Host != "") {
+		return LaunchContract{}, errors.New("invalid frozen browser launch contract")
+	}
 	return launch, nil
+}
+
+func validateFrozenProduct(root string) error {
+	launch, err := loadFrozenLaunch(root)
+	if err != nil {
+		return err
+	}
+	if launch.Execution == "host" {
+		if _, err := manifest.LoadHost(filepath.Join(root, filepath.FromSlash(launch.Host))); err != nil {
+			return fmt.Errorf("verify frozen host: %w", err)
+		}
+		return nil
+	}
+	body, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(launch.BrowserManifest)))
+	if err != nil {
+		return fmt.Errorf("read browser product manifest: %w", err)
+	}
+	var browserManifest BrowserManifest
+	if err := json.Unmarshal(body, &browserManifest); err != nil || browserManifest.Schema != BrowserManifestSchemaV1 || browserManifest.Product != launch.Product || browserManifest.Version != launch.Version || len(browserManifest.Cells) == 0 {
+		return errors.New("invalid browser product manifest")
+	}
+	if !safeRelativePath(launch.Surface.Root) {
+		return errors.New("invalid browser surface root")
+	}
+	surfaceRoot := filepath.Join(root, filepath.FromSlash(launch.Surface.Root))
+	for _, runtimeAsset := range []string{"pulp/runtime.mjs", "pulp/msgpack.mjs", "pulp/worker.mjs"} {
+		if _, err := os.Stat(filepath.Join(surfaceRoot, filepath.FromSlash(runtimeAsset))); err != nil {
+			return fmt.Errorf("missing browser runtime asset %q: %w", runtimeAsset, err)
+		}
+	}
+	seen := map[string]bool{}
+	for _, cell := range browserManifest.Cells {
+		if !identityPattern.MatchString(cell.ID) || seen[cell.ID] || !safeRelativePath(cell.Asset) || !validDigest(cell.SHA256) {
+			return errors.New("invalid browser cell declaration")
+		}
+		seen[cell.ID] = true
+		artifact, err := os.ReadFile(filepath.Join(surfaceRoot, filepath.FromSlash(cell.Asset)))
+		if err != nil {
+			return fmt.Errorf("read browser cell %q: %w", cell.ID, err)
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(artifact)) != cell.SHA256 {
+			return fmt.Errorf("browser cell %q SHA-256 mismatch", cell.ID)
+		}
+	}
+	return nil
+}
+
+func safeRelativePath(value string) bool {
+	if value == "" || filepath.IsAbs(value) {
+		return false
+	}
+	clean := filepath.Clean(filepath.FromSlash(value))
+	return clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator))
 }
 
 func treeDigest(root string) (string, []string, error) {

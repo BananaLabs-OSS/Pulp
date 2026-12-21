@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"github.com/BananaLabs-OSS/Pulp/internal/testworkspace"
 	"io"
 	"log/slog"
 	"net"
@@ -55,6 +56,8 @@ func TestMultiHostHTTPScopesSharedPackageAndRejectsAmbiguousBindings(t *testing.
 
 	portOne := multiHostHTTPReservePort(t)
 	portTwo := multiHostHTTPReservePort(t)
+	t.Setenv("HTTP_HOST", "127.0.0.1")
+	t.Setenv("PULP_HTTP_AUTH", "")
 	t.Setenv("HTTP_PORT", multiHostHTTPReservePort(t))
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	httpCapability := multiHostHTTPCapability(t, "transport.http.inbound")
@@ -392,7 +395,7 @@ func multiHostHTTPAssertResponse(t *testing.T, rawURL, want string) {
 
 func multiHostHTTPBuildSharedCell(t *testing.T, root string) string {
 	t.Helper()
-	fiberRoot, err := filepath.Abs(filepath.Join("..", "..", "Fiber"))
+	fiberRoot, err := filepath.Abs(testworkspace.Path("Fiber"))
 	if err != nil {
 		t.Fatalf("resolve Fiber root: %v", err)
 	}
@@ -445,7 +448,8 @@ func main() {}
 	}
 	command := exec.Command("go", "build", "-buildvcs=false", "-buildmode=c-shared", "-o", wasmPath, ".")
 	command.Dir = sourceDir
-	command.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "GOFLAGS=-mod=mod", "GOCACHE="+filepath.Join(root, "go-cache"))
+	command.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "CGO_ENABLED=0", "GOFLAGS=-mod=mod", "GOCACHE="+filepath.Join(root, "go-cache"))
+	command.Env = command.Environ()
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("build shared API fixture: %v\n%s", err, output)
 	}

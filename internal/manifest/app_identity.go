@@ -17,6 +17,8 @@ type canonicalCellIdentity struct {
 	Provides, Consumes, HostConsumes, DependsOn, Capabilities, SharedMemoryGroups []string
 	Execution                                                                     ExecutionSpec
 	DedicatedThread, Snapshotable                                                 bool
+	IdleTicks                                                                     bool   `json:",omitempty"`
+	IdleTickIntervalMS                                                            uint32 `json:",omitempty"`
 	Restart                                                                       string
 	MaxMemoryPages, CallTimeoutMS                                                 uint32
 	Config                                                                        map[string]any
@@ -77,7 +79,9 @@ func canonicalCell(spec *CellSpec) (canonicalCellIdentity, error) {
 		Provides: sortedCopy(spec.Provides), Consumes: sortedCopy(spec.Consumes), HostConsumes: sortedCopy(spec.HostConsumes),
 		DependsOn: sortedCopy(spec.DependsOn), Capabilities: sortedCopy(spec.Capabilities), SharedMemoryGroups: sortedCopy(spec.SharedMemoryGroups),
 		Execution: spec.Execution, DedicatedThread: spec.DedicatedThread, Snapshotable: spec.Snapshotable,
-		Restart: spec.Restart, MaxMemoryPages: spec.MaxMemoryPages, CallTimeoutMS: spec.CallTimeoutMS,
+		IdleTicks:          spec.IdleTicks,
+		IdleTickIntervalMS: spec.IdleTickIntervalMS,
+		Restart:            spec.Restart, MaxMemoryPages: spec.MaxMemoryPages, CallTimeoutMS: spec.CallTimeoutMS,
 		Config: spec.Config,
 	}, nil
 }

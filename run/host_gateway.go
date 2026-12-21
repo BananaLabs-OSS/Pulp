@@ -14,8 +14,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/BananaLabs-OSS/Pulp/ext"
 	"github.com/BananaLabs-OSS/Pulp/internal/manifest"
 )
+
+const verifiedPrincipalHeader = "X-Pulp-Verified-Principal"
 
 // ApplicationHTTPRuntime is the optional front-door contract implemented by
 // an application runtime that owns an HTTP listener. The address is read only
@@ -44,6 +47,7 @@ type HostGateway struct {
 	logger     *slog.Logger
 	routes     []hostGatewayRoute
 	transport  http.RoundTripper
+	auth       *hostGatewayAuth
 
 	server   *http.Server
 	listener net.Listener
@@ -139,7 +143,11 @@ func NewHostGatewayWithRouters(addr string, bindings []*manifest.RouteBinding, r
 		return len(routes[i].prefix) > len(routes[j].prefix)
 	})
 
-	gateway := &HostGateway{addr: addr, logger: logger, routes: routes}
+	auth, err := newHostGatewayAuthFromEnv(addr)
+	if err != nil {
+		return nil, err
+	}
+	gateway := &HostGateway{addr: addr, logger: logger, routes: routes, auth: auth}
 	gateway.server = &http.Server{Handler: gateway}
 	return gateway, nil
 }
@@ -202,6 +210,12 @@ func parseGatewayUpstream(value string) (*url.URL, error) {
 func newHostGatewayProxy(route hostGatewayRoute, upstream *url.URL, logger *slog.Logger) *httputil.ReverseProxy {
 	proxy := &httputil.ReverseProxy{}
 	proxy.FlushInterval = -1
+	proxy.ModifyResponse = func(response *http.Response) error {
+		if strings.EqualFold(response.Request.Header.Get("Upgrade"), "websocket") {
+			logger.Info("host gateway websocket upstream response", "path", response.Request.URL.Path, "status", response.StatusCode, "origin", response.Request.Header.Get("Origin"), "upstream", response.Request.URL.Host)
+		}
+		return nil
+	}
 	proxy.Rewrite = func(request *httputil.ProxyRequest) {
 		request.SetURL(upstream)
 		remainder := stripGatewayPrefix(request.In.URL.Path, route.prefix)
@@ -214,11 +228,23 @@ func newHostGatewayProxy(route hostGatewayRoute, upstream *url.URL, logger *slog
 		}
 		request.Out.Host = upstream.Host
 		request.SetXForwarded()
+		// Preserve the browser's validated public Origin. The scoped WebSocket
+		// listener explicitly admits configured public origins after this
+		// authenticated edge; replacing it with the private loopback address would
+		// make that second boundary reject an otherwise valid upgrade.
 		// These are host-owned routing assertions. A client cannot select or
 		// impersonate a sibling application by injecting them.
 		request.Out.Header.Set("X-Pulp-Application", route.identity.ApplicationID)
 		request.Out.Header.Set("X-Pulp-Application-Instance", route.identity.InstanceID)
 		request.Out.Header.Set("X-Forwarded-Prefix", route.prefix)
+		// The public gateway has already authenticated this request. Carry that
+		// assertion across the private loopback hop under a host-only header; the
+		// inner HTTP capability consumes it and never exposes this header to a
+		// cell. ServeHTTP strips any browser-supplied value before authentication.
+		request.Out.Header.Del(verifiedPrincipalHeader)
+		if principal := strings.TrimSpace(request.In.Header.Get("X-Pulp-Principal")); principal != "" {
+			request.Out.Header.Set(verifiedPrincipalHeader, principal)
+		}
 	}
 	proxy.ErrorHandler = func(writer http.ResponseWriter, request *http.Request, err error) {
 		logger.Error("host gateway upstream failed", "path", request.URL.Path, "target", route.identity.String(), "err", err)
@@ -252,6 +278,14 @@ func joinGatewayPath(base, path string) string {
 }
 
 func (g *HostGateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	// This assertion is meaningful only when this gateway creates it for the
+	// private application hop. A public caller can never supply one.
+	request.Header.Del(verifiedPrincipalHeader)
+	request.Header.Del(ext.AuthenticatedCredentialHandoffHeader)
+	websocket := strings.EqualFold(request.Header.Get("Upgrade"), "websocket")
+	if websocket {
+		g.logger.Info("host gateway websocket request", "path", request.URL.Path, "origin", request.Header.Get("Origin"), "forwarded_host", request.Header.Get("X-Forwarded-Host"), "forwarded_proto", request.Header.Get("X-Forwarded-Proto"), "has_cookie", request.Header.Get("Cookie") != "", "has_csrf", request.URL.Query().Get("pulp_csrf") != "")
+	}
 	if g.healthPath != "" && request.URL.Path == g.healthPath && (request.Method == http.MethodGet || request.Method == http.MethodHead) {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.Header().Set("Cache-Control", "no-store")
@@ -260,6 +294,52 @@ func (g *HostGateway) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 			_, _ = writer.Write([]byte("{\"status\":\"healthy\"}\n"))
 		}
 		return
+	}
+	if g.auth != nil {
+		if g.auth.handlePublic(writer, request) {
+			return
+		}
+		principal, admission := g.auth.authorizeAdmission(request)
+		ok := principal != ""
+		if !admission {
+			principal, ok = g.auth.authorize(writer, request)
+		} else if !ok {
+			http.Error(writer, "unauthorized", http.StatusUnauthorized)
+		}
+		if !ok {
+			if websocket {
+				g.logger.Warn("host gateway websocket authorization rejected", "path", request.URL.Path)
+			}
+			return
+		}
+		if websocket {
+			g.logger.Info("host gateway websocket authorized", "path", request.URL.Path, "principal", principal)
+		}
+		// The gateway is the only authority allowed to make this assertion.
+		request.Header.Del("Authorization")
+		request.Header.Del("Cookie")
+		request.Header.Del("X-Pulp-CSRF")
+		request.Header.Del("X-Pulp-Principal")
+		request.Header.Set("X-Pulp-Principal", principal)
+		query := request.URL.Query()
+		query.Del("pulp_csrf")
+		request.URL.RawQuery = query.Encode()
+	} else {
+		// Without a configured public authenticator there is no account
+		// assertion to forward. In particular, never upgrade a caller-supplied
+		// principal into a trusted private-hop assertion.
+		request.Header.Del("X-Pulp-Principal")
+	}
+	if !websocket {
+		reference, release, err := ext.LeaseAuthenticatedCredential(request.Context())
+		if err != nil {
+			http.Error(writer, "credential handoff unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer release()
+		if reference != "" {
+			request.Header.Set(ext.AuthenticatedCredentialHandoffHeader, reference)
+		}
 	}
 	for index := range g.routes {
 		route := &g.routes[index]
@@ -283,6 +363,9 @@ func (g *HostGateway) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 			}
 			proxy := newHostGatewayProxy(*route, upstream, g.logger)
 			proxy.Transport = g.transport
+			if websocket {
+				g.logger.Info("host gateway websocket proxying", "path", request.URL.Path, "target", route.identity.String(), "upstream", upstream.String())
+			}
 			proxy.ServeHTTP(writer, request)
 			return
 		}

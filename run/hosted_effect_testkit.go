@@ -27,6 +27,8 @@ import (
 // process-global production configuration beyond what a supplied extension
 // itself deliberately reads.
 type HostedEffectTestHostOptions struct {
+	// Lifecycle owns explicitly bound native effects, just as in production.
+	Lifecycle    ApplicationLifecycleObserver
 	StorageRoot  string
 	Capabilities map[string]ext.Capability
 	Logger       *slog.Logger
@@ -62,6 +64,8 @@ type hostedEffectTestApplication struct {
 	capabilityScope ext.Scope
 	cross           *crossApplicationRegistry
 	providerAccess  *applicationProviderAccess
+	lifecycle       ApplicationLifecycleObserver
+	retired         bool
 }
 
 // StartHostedEffectTestHost loads the exact application graph described by a
@@ -97,13 +101,17 @@ func StartHostedEffectTestHost(ctx context.Context, hostPath string, options Hos
 	}
 	cross := newCrossApplicationRegistry()
 	for _, application := range applications {
-		started, startErr := startHostedEffectTestApplication(hostCtx, options.StorageRoot, hosted.endpoints, cross, options.Capabilities, options.Logger, options.ResolveWASM, application)
+		started, startErr := startHostedEffectTestApplication(hostCtx, options.StorageRoot, hosted.endpoints, cross, options.Capabilities, options.Logger, options.ResolveWASM, options.Lifecycle, application)
+		if started != nil {
+			hosted.apps[application.Identity] = started
+			hosted.order = append(hosted.order, application.Identity)
+		}
 		if startErr != nil {
-			_ = hosted.Shutdown(context.Background())
+			if cleanupErr := hosted.Shutdown(context.Background()); cleanupErr != nil {
+				return hosted, errors.Join(startErr, cleanupErr)
+			}
 			return nil, startErr
 		}
-		hosted.apps[application.Identity] = started
-		hosted.order = append(hosted.order, application.Identity)
 	}
 	return hosted, nil
 }
@@ -116,6 +124,7 @@ func startHostedEffectTestApplication(
 	capabilities map[string]ext.Capability,
 	logger *slog.Logger,
 	resolveWASM func(HostedApplication, string, string) (string, error),
+	lifecycle ApplicationLifecycleObserver,
 	application HostedApplication,
 ) (*hostedEffectTestApplication, error) {
 	loaded, err := manifest.LoadApp(application.ManifestPath)
@@ -150,15 +159,17 @@ func startHostedEffectTestApplication(
 	if err != nil {
 		return nil, err
 	}
+	started := &hostedEffectTestApplication{application: application, capabilityScope: capabilityScope, cross: cross}
 	active := make([]ext.Capability, 0, len(declared))
 	for name := range declared {
 		capability := capabilities[name]
+		active = append(active, capability)
+		started.capabilities = active
 		if capability.Setup != nil {
 			if err := capability.Setup(ext.SetupEnv{Scope: capabilityScope, StorageRoot: hostedEffectTestStorageRoot(storageRoot, application), Endpoints: endpoints, Logger: logger}); err != nil {
-				return nil, fmt.Errorf("hosted effect test kit: setup %s capability %q: %w", application.Identity, name, err)
+				return started, fmt.Errorf("hosted effect test kit: setup %s capability %q: %w", application.Identity, name, err)
 			}
 		}
-		active = append(active, capability)
 	}
 
 	cells := make(map[string]*cellRuntime, len(loaded.Cells.Order))
@@ -171,41 +182,49 @@ func startHostedEffectTestApplication(
 	}
 	registry.Always(siblingCapabilityWithCrossApplication(newSiblingRegistry(cells), cross, application))
 	if missing := validateSiblingLinks(cells); len(missing) != 0 {
-		return nil, fmt.Errorf("hosted effect test kit: %s local composition links: %v", application.Identity, missing)
+		return started, fmt.Errorf("hosted effect test kit: %s local composition links: %v", application.Identity, missing)
 	}
 
-	started := &hostedEffectTestApplication{application: application, cells: cells, capabilities: active, capabilityScope: capabilityScope, cross: cross}
+	started.cells = cells
 	for _, spec := range loaded.Cells.Order {
 		scope, scopeErr := application.NewCellScope(spec.Name, "primary")
 		if scopeErr != nil {
-			started.close(context.Background())
-			return nil, scopeErr
+			return started, scopeErr
 		}
 		cell, loadErr := host.LoadScoped(ctx, spec, registry, nil, logger, scope)
-		if loadErr != nil {
-			started.close(context.Background())
-			return nil, fmt.Errorf("hosted effect test kit: load %s/%s: %w", application.Identity, spec.Name, loadErr)
+		if cell != nil {
+			cells[spec.Name].cell = cell
+			started.loaded = append(started.loaded, cell)
 		}
-		cells[spec.Name].cell = cell
-		started.loaded = append(started.loaded, cell)
+		if loadErr != nil {
+			return started, fmt.Errorf("hosted effect test kit: load %s/%s: %w", application.Identity, spec.Name, loadErr)
+		}
 		config, configErr := manifest.EncodeConfig(spec.Config)
 		if configErr != nil {
-			started.close(context.Background())
-			return nil, configErr
+			return started, configErr
 		}
 		if initErr := cell.Init(ctx, config); initErr != nil {
-			started.close(context.Background())
-			return nil, fmt.Errorf("hosted effect test kit: init %s/%s: %w", application.Identity, spec.Name, initErr)
+			return started, fmt.Errorf("hosted effect test kit: init %s/%s: %w", application.Identity, spec.Name, initErr)
 		}
 	}
 	started.providerAccess = &applicationProviderAccess{identity: application.Identity, runtimes: cells, active: true}
 	if err := deploymentOperatorCommands.bind(application.Identity, started.providerAccess); err != nil {
-		started.close(context.Background())
-		return nil, fmt.Errorf("hosted effect test kit: bind operator commands: %w", err)
+		return started, fmt.Errorf("hosted effect test kit: bind operator commands: %w", err)
 	}
 	if err := cross.markReady(application, &applicationRuntime{application: application, runtimes: cells}); err != nil {
-		started.close(context.Background())
-		return nil, fmt.Errorf("hosted effect test kit: register %s providers: %w", application.Identity, err)
+		return started, fmt.Errorf("hosted effect test kit: register %s providers: %w", application.Identity, err)
+	}
+	started.lifecycle = lifecycle
+	if lifecycle != nil {
+		var err error
+		if observer, ok := lifecycle.(ApplicationLifecycleObserverV2); ok {
+			err = observer.AfterApplicationStartWithProvider(ctx, application.Identity, started.providerAccess)
+		} else {
+			err = lifecycle.AfterApplicationStart(ctx, application.Identity)
+		}
+		if err != nil {
+			return started, fmt.Errorf("hosted effect test kit: start observer: %w", err)
+		}
 	}
 	return started, nil
 }
@@ -239,7 +258,7 @@ func (h *HostedEffectTestHost) CallProvider(ctx context.Context, identity Applic
 	if !allowed {
 		return nil, fmt.Errorf("hosted effect test kit: cell %q does not provide %q", cellName, provider)
 	}
-	return runtime.cell.Call(ctx, provider, args)
+	return application.providerAccess.CallProvider(ctx, cellName, provider, args)
 }
 
 // HTTPAddress returns the private endpoint published by one exact hosted
@@ -316,34 +335,44 @@ func (h *HostedEffectTestHost) Shutdown(ctx context.Context) error {
 	h.pumps = map[ApplicationIdentity]context.CancelFunc{}
 	h.pumpMu.Unlock()
 	h.pumpWG.Wait()
-	if h.cancel != nil {
-		h.cancel()
-	}
 	var failures []error
 	for index := len(h.order) - 1; index >= 0; index-- {
 		identity := h.order[index]
 		if application := h.apps[identity]; application != nil {
 			if err := application.close(ctx); err != nil {
 				failures = append(failures, err)
+			} else {
+				delete(h.apps, identity)
 			}
 		}
 	}
-	h.apps = nil
+	if len(h.apps) == 0 {
+		h.apps = nil
+		if h.cancel != nil {
+			h.cancel()
+		}
+	}
 	return errors.Join(failures...)
 }
 
 func (h *hostedEffectTestApplication) close(ctx context.Context) error {
+	if h == nil || h.retired {
+		return nil
+	}
+	if h.cross != nil {
+		h.cross.markUnavailable(h.application.Identity)
+	}
+	if h.lifecycle != nil {
+		if err := h.lifecycle.BeforeApplicationShutdown(ctx, h.application.Identity); err != nil {
+			// Keep provider access/cells/capabilities alive for a bounded drain retry.
+			return err
+		}
+	}
 	if h.providerAccess != nil {
 		deploymentOperatorCommands.unbind(h.application.Identity, h.providerAccess)
 		h.providerAccess.revoke()
 	}
-	if h == nil {
-		return nil
-	}
 	var failures []error
-	if h.cross != nil {
-		h.cross.markUnavailable(h.application.Identity)
-	}
 	for index := len(h.loaded) - 1; index >= 0; index-- {
 		if err := h.loaded[index].Shutdown(ctx); err != nil {
 			failures = append(failures, err)
@@ -352,12 +381,18 @@ func (h *hostedEffectTestApplication) close(ctx context.Context) error {
 			failures = append(failures, err)
 		}
 	}
+	if len(failures) != 0 {
+		return errors.Join(failures...)
+	}
 	for _, capability := range h.capabilities {
 		if capability.TeardownScope != nil {
 			if err := capability.TeardownScope(ctx, h.capabilityScope); err != nil {
 				failures = append(failures, err)
 			}
 		}
+	}
+	if len(failures) == 0 {
+		h.retired = true
 	}
 	return errors.Join(failures...)
 }

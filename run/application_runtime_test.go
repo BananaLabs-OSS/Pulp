@@ -154,8 +154,55 @@ sha256 = "%x"
 	if err := msgpack.Unmarshal(output, &result); err != nil || result["value"] != int64(42) {
 		t.Fatalf("logical call result = %#v, err=%v", result, err)
 	}
+	// Host lifecycle bridges must resolve the same logical members as sibling
+	// calls, without granting another fused member's provider contract.
+	cross := newCrossApplicationRegistry()
+	hosted := runtime.host.runtime.application
+	if err := cross.markReady(hosted, runtime.host.runtime); err != nil {
+		t.Fatal(err)
+	}
+	defer cross.markUnavailable(hosted.Identity)
+	caller := testCrossApplicationCaller([]string{hosted.Identity.ApplicationID}, "math.double", "math.other")
+	output, err = cross.call(context.Background(), caller, hosted.Identity, "alpha", "math.double", input)
+	if err != nil {
+		t.Fatalf("cross-application call to fused logical member: %v", err)
+	}
+	if err := msgpack.Unmarshal(output, &result); err != nil || result["value"] != int64(42) {
+		t.Fatalf("cross-application logical result = %#v, err=%v", result, err)
+	}
+	for _, denied := range []struct{ cell, provider string }{{"alpha", "math.other"}, {"beta", "math.double"}, {"math-engine", "math.double"}, {"foreign", "math.double"}} {
+		if _, err := cross.call(context.Background(), caller, hosted.Identity, denied.cell, denied.provider, input); err == nil {
+			t.Fatalf("cross-application access escaped logical contract %s/%s", denied.cell, denied.provider)
+		}
+	}
+	withoutGrant := testCrossApplicationCaller([]string{hosted.Identity.ApplicationID})
+	if _, err := cross.call(context.Background(), withoutGrant, hosted.Identity, "alpha", "math.double", input); err == nil {
+		t.Fatal("fused cross-application call bypassed caller grant")
+	}
+	access := runtime.host.runtime.providerAccess
+	output, err = access.CallProvider(context.Background(), "alpha", "math.double", input)
+	if err != nil {
+		t.Fatalf("host provider call to fused logical member: %v", err)
+	}
+	if err := msgpack.Unmarshal(output, &result); err != nil || result["value"] != int64(42) {
+		t.Fatalf("host logical call result = %#v, err=%v", result, err)
+	}
+	for _, denied := range []struct{ cell, provider string }{{"alpha", "math.other"}, {"beta", "math.double"}, {"foreign", "math.double"}} {
+		if _, err := access.CallProvider(context.Background(), denied.cell, denied.provider, input); err == nil {
+			t.Fatalf("host access allowed undeclared provider %s/%s", denied.cell, denied.provider)
+		}
+	}
+	if _, ok := access.providerCallLocks.Load("math-engine"); !ok {
+		t.Fatal("fused members must share the physical runtime lock")
+	}
+	if _, ok := access.providerCallLocks.Load("alpha"); ok {
+		t.Fatal("logical member used a separate execution lock")
+	}
 	if err := runtime.Shutdown(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := access.CallProvider(context.Background(), "alpha", "math.double", input); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("fused host provider access after shutdown = %v", err)
 	}
 	if got := logs.String(); !strings.Contains(got, `msg="physical execution unit active" unit=math artifact=math-engine members=2`) {
 		t.Fatalf("startup did not report the selected physical execution unit:\n%s", got)

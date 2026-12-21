@@ -183,3 +183,60 @@ func TestDescriptorRejectsWorkbenchEscape(t *testing.T) {
 		t.Fatal("escaping application accepted")
 	}
 }
+
+func TestAssembleFrozenBrowserLocalSurface(t *testing.T) {
+	root := t.TempDir()
+	write := func(relative, body string) {
+		path := filepath.Join(root, filepath.FromSlash(relative))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wasm := []byte("browser wasm fixture")
+	digest := fmt.Sprintf("%x", sha256.Sum256(wasm))
+	write("public/index.html", "browser product")
+	write("engine/timer.wasm", string(wasm))
+	write("engine/pulp.cell.toml", fmt.Sprintf("name = \"timer-engine\"\nversion = \"1\"\nwasm = \"timer.wasm\"\nwasm_sha256 = %q\nprovides = [\"timer.apply.v1\"]\n", digest))
+	write("pulp.product.json", `{"schema":"pulp.product/v1","id":"banana.browser","name":"Browser","version":"1","applications":[],"entrypoint":{"surface":"web","path":"/"},"host":{},"capabilities":{},"surfaces":[{"id":"web","kind":"web","root":"public","execution":{"mode":"browser-local","cells":[{"id":"timer","manifest":"engine/pulp.cell.toml"}],"capabilities":{"optional":["notification.show.v1"]}}}]}`)
+	output := filepath.Join(root, "dist")
+	assembly, err := AssembleFrozen(filepath.Join(root, "pulp.product.json"), output, "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assembly.HostManifest != "" || assembly.BrowserManifest == "" {
+		t.Fatalf("browser assembly = %#v", assembly)
+	}
+	for _, relative := range []string{"surface/web/pulp/runtime.mjs", "surface/web/pulp/msgpack.mjs", "surface/web/pulp/worker.mjs", "surface/web/pulp/cells/timer.wasm", "surface/web/pulp/pulp.browser.json"} {
+		if _, err := os.Stat(filepath.Join(output, relative)); err != nil {
+			t.Fatalf("missing %s: %v", relative, err)
+		}
+	}
+	launchBody, err := os.ReadFile(assembly.LaunchManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var launch LaunchContract
+	if err := json.Unmarshal(launchBody, &launch); err != nil {
+		t.Fatal(err)
+	}
+	if launch.Execution != "browser-local" || launch.Host != "" || launch.BrowserManifest != "surface/web/pulp/pulp.browser.json" {
+		t.Fatalf("browser launch = %#v", launch)
+	}
+	planBody, err := os.ReadFile(assembly.PlanManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(launchBody), root) || strings.Contains(string(planBody), root) {
+		t.Fatal("browser-local frozen metadata leaked source paths")
+	}
+}
+
+func TestBrowserLocalRequiresCell(t *testing.T) {
+	d := Descriptor{Schema: SchemaV1, ID: "bad.browser", Name: "Bad", Version: "1", Applications: []Application{{ID: "bad", Manifest: "app.toml"}}, Entrypoint: Entrypoint{Application: "bad", Surface: "web"}, Host: Host{Module: "go.mod"}, Surfaces: []Surface{{ID: "web", Kind: "web", Root: "public", Execution: SurfaceExecution{Mode: "browser-local"}}}}
+	if err := d.Validate(); err == nil || !strings.Contains(err.Error(), "at least one cell") {
+		t.Fatalf("browser surface without cells = %v", err)
+	}
+}

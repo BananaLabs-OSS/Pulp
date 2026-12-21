@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/BananaLabs-OSS/Pulp/ext"
 	"github.com/BananaLabs-OSS/Pulp/internal/manifest"
@@ -31,6 +32,7 @@ import (
 // handler needs: lookup a cell by name and verify the caller is allowed to
 // invoke an exact manifest-declared provider/function.
 type siblingRegistry struct {
+	logger         *slog.Logger
 	runtimes       map[string]*cellRuntime
 	logicalSpecs   map[string]*manifest.CellSpec
 	physicalTarget map[string]string
@@ -42,8 +44,12 @@ func newSiblingRegistry(runtimes map[string]*cellRuntime) *siblingRegistry {
 
 // newPlacedSiblingRegistry keeps public sibling addresses logical while the
 // deployment plan may route them to a smaller set of physical runtimes.
-func newPlacedSiblingRegistry(runtimes map[string]*cellRuntime, logicalSpecs map[string]*manifest.CellSpec, physicalTarget map[string]string) *siblingRegistry {
-	return &siblingRegistry{runtimes: runtimes, logicalSpecs: logicalSpecs, physicalTarget: physicalTarget}
+func newPlacedSiblingRegistry(runtimes map[string]*cellRuntime, logicalSpecs map[string]*manifest.CellSpec, physicalTarget map[string]string, loggers ...*slog.Logger) *siblingRegistry {
+	var logger *slog.Logger
+	if len(loggers) > 0 {
+		logger = loggers[0]
+	}
+	return &siblingRegistry{runtimes: runtimes, logicalSpecs: logicalSpecs, physicalTarget: physicalTarget, logger: logger}
 }
 
 func (r *siblingRegistry) resolveTarget(target string) string {
@@ -91,7 +97,7 @@ func siblingCapabilityWithCrossApplication(reg *siblingRegistry, crossApplicatio
 				) (rc uint32) {
 					defer func() {
 						if r := recover(); r != nil {
-							slog.Default().Error("pulp_call host panic",
+							reg.effectiveLogger().Error("pulp_call host panic",
 								"caller", caller,
 								"panic", r,
 								"stack", string(debug.Stack()),
@@ -127,7 +133,7 @@ func siblingCapabilityWithCrossApplication(reg *siblingRegistry, crossApplicatio
 
 					// Permission check against the caller's manifest.
 					if !allowedToCall(reg, caller, target, funcName) {
-						slog.Default().Warn("pulp_call denied by manifest",
+						reg.effectiveLogger().Warn("pulp_call denied by manifest",
 							"caller", caller,
 							"target", target,
 							"provider", funcName,
@@ -135,9 +141,16 @@ func siblingCapabilityWithCrossApplication(reg *siblingRegistry, crossApplicatio
 						return 11 // "not allowed"
 					}
 
+					started := time.Now()
 					resp, err := reg.callDirect(ctx, caller, target, funcName, args)
+					if elapsed := time.Since(started); elapsed >= time.Second {
+						// Manifest names and elapsed time only: never log arguments,
+						// results, credentials, or application record identifiers.
+						reg.effectiveLogger().Info("pulp_call slow provider", "caller", caller,
+							"target", target, "provider", funcName, "elapsed_ms", elapsed.Milliseconds())
+					}
 					if err != nil {
-						slog.Default().Warn("pulp_call target failed",
+						reg.effectiveLogger().Warn("pulp_call target failed",
 							"caller", caller,
 							"target", target,
 							"provider", funcName,
@@ -223,12 +236,13 @@ func (r *siblingRegistry) callDirect(ctx context.Context, caller, target, funcNa
 		return nil, fmt.Errorf("target cell %q is not running", target)
 	}
 	_ = caller
-	return callRuntimeProvider(ctx, targetRT, funcName, args, slog.Default())
+	return callRuntimeProvider(ctx, targetRT, funcName, args, r.effectiveLogger())
 }
 
 // callRuntimeProvider contains synchronous-call crash recovery. Interruptible
 // WASM must be closed to unwind a deadline, but that must not poison every
-// later request. Reinstantiate the placement after a closed-module failure and
+// later request. An allocator bounds trap also leaves the guest unusable even
+// when wazero has not closed its module. Reinstantiate after either failure and
 // return the original error without replaying the call: callers may retry a
 // read, while mutations retain their own explicit idempotency contract.
 func callRuntimeProvider(ctx context.Context, rt *cellRuntime, provider string, args []byte, logger *slog.Logger) ([]byte, error) {
@@ -240,7 +254,7 @@ func callRuntimeProvider(ctx context.Context, rt *cellRuntime, provider string, 
 	}
 	response, err := cell.Call(ctx, provider, args)
 	rt.execution.RUnlock()
-	if err == nil || !closedModuleCallError(err) || rt.ctx.Err() != nil {
+	if err == nil || !unusableModuleCallError(err) || rt.ctx.Err() != nil {
 		return response, err
 	}
 
@@ -248,6 +262,10 @@ func callRuntimeProvider(ctx context.Context, rt *cellRuntime, provider string, 
 	defer rt.execution.Unlock()
 	// Another failed caller may already have replaced this exact instance.
 	if rt.cell == cell {
+		// Initialization can itself fail or exhaust the process budget. Preserve
+		// the triggering provider before attempting recovery, without logging
+		// request arguments or potentially sensitive guest error text.
+		logger.Warn("cell synchronous call trap; re-instantiating", "cell", rt.spec.Name, "provider", provider)
 		if reinstantiateCell(rt, logger) {
 			logger.Warn("cell RE-INSTANTIATED after synchronous call trap", "cell", rt.spec.Name, "provider", provider)
 		} else {
@@ -257,11 +275,16 @@ func callRuntimeProvider(ctx context.Context, rt *cellRuntime, provider string, 
 	return nil, err
 }
 
-func closedModuleCallError(err error) bool {
+func unusableModuleCallError(err error) bool {
 	if err == nil {
 		return false
 	}
 	text := strings.ToLower(err.Error())
+	for _, stage := range []string{"write name: ", "write args: ", "alloc out-params: "} {
+		if strings.HasPrefix(text, stage+"pulp_alloc trap: wasm error: out of bounds memory access") {
+			return true
+		}
+	}
 	return strings.Contains(text, "module closed") ||
 		strings.Contains(text, "module has already been closed")
 }
@@ -367,4 +390,11 @@ func validatePlacedSiblingLinks(logical map[string]*manifest.CellSpec) []string 
 		}
 	}
 	return missing
+}
+
+func (r *siblingRegistry) effectiveLogger() *slog.Logger {
+	if r != nil && r.logger != nil {
+		return r.logger
+	}
+	return slog.Default()
 }
